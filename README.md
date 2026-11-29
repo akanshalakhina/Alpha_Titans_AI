@@ -106,6 +106,12 @@ node --test tests/frontend/
 
 Run `tests/agents` and `tests/cloud` separately, and keep ffmpeg on `PATH`.
 
+`pip install -r requirements-dev.txt` adds CheckAgent, which runs
+`tests/agents/test_checkagent_contract.py`: every Groq agent must use a good
+model reply, and survive a failed or unusable one (rate limit, server error,
+cut-off or non-JSON reply) with a degraded result that names its fallback.
+Without CheckAgent that file is skipped.
+
 ## Deployment
 
 The cloud setup lives in [`deploy/cloud/`](deploy/cloud): systemd units for the

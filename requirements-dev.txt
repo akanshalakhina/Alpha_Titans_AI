@@ -1,0 +1,10 @@
+# Test-only extras. The app never imports these.
+#
+#   pip install -r requirements.txt -r requirements-dev.txt
+#
+# Pinned exactly: CheckAgent is young and its API has moved between
+# properties and methods across releases. tests/agents/test_checkagent_contract.py
+# skips itself when it is not installed, so the rest of the suite does not
+# depend on it.
+pytest
+checkagent==2.1.0
