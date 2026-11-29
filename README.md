@@ -119,6 +119,11 @@ if any agent now takes a different path on those replies. Re-record it after
 changing a prompt on purpose (spends real quota, reads `.env`):
 `AT_RECORD_CASSETTE=1 python -m pytest tests/agents/test_checkagent_replay.py -k record -s`
 
+`tests/agents/test_checkagent_safety.py` throws CheckAgent's 50 injection and
+jailbreak probes at the render boundary, the on-screen text and the prompts,
+assuming a model that obeys them. The guard it tests lives in
+`server/agents/tools/untrusted.py`.
+
 ## Deployment
 
 The cloud setup lives in [`deploy/cloud/`](deploy/cloud): systemd units for the
