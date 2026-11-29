@@ -248,3 +248,57 @@ class Replay:
         return [(i.request.body["agent"], i.request.body["n"])
                 for k, i in enumerate(self.engine.cassette.interactions)
                 if k not in used]
+
+
+# ---------------------------------------------------------------- judging
+#
+# CheckAgent's RubricJudge takes any `async (system, user) -> str`. This one
+# is the project's own LLMClient pointed at a DIFFERENT model from the one
+# that wrote the text, so no model grades its own work.
+
+import asyncio
+import os
+from pathlib import Path
+
+JUDGE_MODEL = "openai/gpt-oss-120b"
+JUDGE_FALLBACK = "qwen/qwen3.8-27b"
+ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+
+
+def use_project_models(monkeypatch) -> dict:
+    """Put this machine's model settings back for one test, from .env.
+
+    conftest empties them before every test so nothing spends quota by
+    accident; a test that MEANS to (recording, judging) calls this. Values
+    are never printed. Returns the settings it restored, keys only usable
+    by the caller."""
+    assert ENV_FILE.exists(), "this test needs the project's .env"
+    found = {}
+    for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        key, sep, val = line.strip().partition("=")
+        if sep and key.startswith(("AT_LLM_", "AT_VISION_")):
+            found[key] = val.strip().strip("\"'")
+            monkeypatch.setenv(key, found[key])
+    return found
+
+
+def judge_llm(monkeypatch):
+    """An async judge callable on the judge model, never the writer's."""
+    writer = os.environ.get("AT_LLM_MODEL", "")
+    judge = os.environ.get("AT_JUDGE_MODEL") or JUDGE_MODEL
+    fallback = os.environ.get("AT_JUDGE_FALLBACK") or JUDGE_FALLBACK
+    assert judge != writer, f"the judge must not be the writer ({writer})"
+    monkeypatch.setenv("AT_LLM_MODEL", judge)
+    monkeypatch.setenv("AT_LLM_FALLBACK_MODELS",
+                       ",".join(m for m in (fallback,) if m != writer))
+    client = LLMClient()
+
+    async def call(system: str, user: str) -> str:
+        reply = await asyncio.to_thread(
+            client.complete, system + "\n\n" + user, 2000)
+        if reply.error:
+            raise RuntimeError(f"judge call failed: {reply.error}")
+        return reply.text
+
+    call.model = judge
+    return call

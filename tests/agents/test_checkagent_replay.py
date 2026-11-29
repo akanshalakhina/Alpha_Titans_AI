@@ -39,12 +39,12 @@ from agents.artifacts import JobSettings  # noqa: E402
 from agents.runner import make_job, run_job  # noqa: E402
 from agents.trace import shared_tracer  # noqa: E402
 
-from _checkagent_bridge import Replay, RecordingLLM  # noqa: E402
+from _checkagent_bridge import (Replay, RecordingLLM,  # noqa: E402
+                                use_project_models)
 
 HERE = Path(__file__).resolve().parent
 CASSETTE = HERE / "cassettes" / "full_run.json"
 EXPECT = HERE / "cassettes" / "full_run.expect.json"
-ENV_FILE = HERE.parents[1] / ".env"
 CALM, LIVELY = "01_calm.mp4", "02_lively.mp4"
 # one id for recording and replay: prompts may carry it
 JOB_ID = "replayjob"
@@ -100,11 +100,7 @@ def test_record_a_real_run(production_env, monkeypatch, agent_root,
                            lively_clip, calm_clip, pool):
     # conftest empties every model setting before each test; put this
     # machine's back for this one test, from .env, without printing them
-    assert ENV_FILE.exists(), "recording needs the project's .env"
-    for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-        key, sep, val = line.strip().partition("=")
-        if sep and key.startswith(("AT_LLM_", "AT_VISION_")):
-            monkeypatch.setenv(key, val.strip().strip("\"'"))
+    use_project_models(monkeypatch)
 
     job = _job(agent_root, lively_clip, calm_clip, JOB_ID)
     llm = RecordingLLM(test_id="tests/agents/test_checkagent_replay")

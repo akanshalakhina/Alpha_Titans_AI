@@ -124,6 +124,15 @@ jailbreak probes at the render boundary, the on-screen text and the prompts,
 assuming a model that obeys them. The guard it tests lives in
 `server/agents/tools/untrusted.py`.
 
+`tests/agents/test_checkagent_judge.py` asks a second model to grade what the
+agents actually wrote - story, narration, captions, title and the Why
+summary - on this machine's newest real productions, three times each, and
+writes every score and reason to `outputs/_judge/`. A calibration test first
+checks the judge marks bad samples down. It spends quota (about 20 calls),
+so it runs only when asked:
+`AT_JUDGE=1 python -m pytest tests/agents/test_checkagent_judge.py -s`
+(`AT_JUDGE_JOB_IDS=<id>,<id>` picks the productions).
+
 ## Deployment
 
 The cloud setup lives in [`deploy/cloud/`](deploy/cloud): systemd units for the
