@@ -213,6 +213,9 @@ class Replay:
         self.mismatches: list[tuple[str, int]] = []
         self.drift: list[tuple[str, int]] = []
         self.calls: list[tuple[str, int]] = []
+        # every prompt the CURRENT code sent: its size, its output cap, and
+        # whether it carried frames (Gemini) or not (Groq)
+        self.prompts: list[dict] = []
 
     def client(self) -> LLMClient:
         return LLMClient(transport=self.transport)
@@ -222,6 +225,10 @@ class Replay:
         n = self._count.next(agent)
         with self._lock:
             self.calls.append((agent, n))
+            self.prompts.append({"agent": agent, "n": n,
+                                 "chars": len(prompt),
+                                 "max_tokens": max_tokens,
+                                 "images": len(images or [])})
             try:
                 hit = self.engine.match(RecordedRequest(
                     kind="llm", method="complete",
@@ -302,3 +309,68 @@ def judge_llm(monkeypatch):
 
     call.model = judge
     return call
+
+
+# ---------------------------------------------------------------- workflow
+
+from checkagent.multiagent.trace import Handoff, MultiAgentTrace
+
+# graph node -> the agent id its trace spans carry; finish/escalate write
+# no span of their own
+NODE_AGENT = {"render": "rendering"}
+SILENT_NODES = {"__start__", "__end__", "finish", "escalate"}
+
+
+def workflow_trace(spans: list[dict]) -> MultiAgentTrace:
+    """A whole production as one CheckAgent MultiAgentTrace: one AgentRun
+    per span, in seq order, and a handoff between each consecutive pair."""
+    runs = [span_to_run(s) for s in sorted(spans, key=lambda s: s["seq"])]
+    mt = MultiAgentTrace()
+    for r in runs:
+        mt.add_run(r)
+    for a, b in zip(runs, runs[1:]):
+        if a.agent_id != b.agent_id:
+            mt.add_handoff(Handoff(from_agent_id=a.agent_id,
+                                   to_agent_id=b.agent_id,
+                                   from_run_id=a.run_id, to_run_id=b.run_id))
+    return mt
+
+
+def graph_edges() -> tuple[set, set]:
+    """(straight, loop) edges between AGENTS, read off the compiled graph.
+
+    Nodes that write no span are bridged over (critic -> finish ->
+    thumbnail becomes critic -> thumbnail). The conditional edge back into
+    an earlier node is the loop."""
+    import tempfile
+    from agents.graph import build_graph
+    graph, conn = build_graph(Path(tempfile.mkdtemp()) / "edges.db")
+    try:
+        raw = [(e.source, e.target, e.conditional)
+               for e in graph.get_graph().edges]
+    finally:
+        conn.close()
+    succ: dict[str, list] = {}
+    for a, b, cond in raw:
+        succ.setdefault(a, []).append((b, cond))
+
+    def reach(node, cond, seen=()):
+        out = set()
+        for b, c in succ.get(node, []):
+            c = c or cond
+            if b in SILENT_NODES:
+                if b not in seen:
+                    out |= reach(b, c, seen + (b,))
+            else:
+                out.add((NODE_AGENT.get(b, b), c))
+        return out
+
+    straight, loop = set(), set()
+    for a in succ:
+        if a in SILENT_NODES:
+            continue
+        for b, cond in reach(a, False):
+            edge = (NODE_AGENT.get(a, a), b)
+            # the only conditional edge into a non-silent node is the cycle
+            (loop if cond and b == "editing_director" else straight).add(edge)
+    return straight, loop

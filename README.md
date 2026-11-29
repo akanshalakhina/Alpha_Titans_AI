@@ -133,6 +133,12 @@ so it runs only when asked:
 `AT_JUDGE=1 python -m pytest tests/agents/test_checkagent_judge.py -s`
 (`AT_JUDGE_JOB_IDS=<id>,<id>` picks the productions).
 
+`tests/agents/test_checkagent_workflow.py` checks whole productions as one
+trace: every agent runs after what it depends on (read off the compiled
+graph), each re-cut is a full lap and never more than two, a run ends "done"
+only when its last critique passed, and one production stays inside Groq's
+free-tier limits.
+
 ## Deployment
 
 The cloud setup lives in [`deploy/cloud/`](deploy/cloud): systemd units for the
