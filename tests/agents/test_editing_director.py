@@ -399,3 +399,30 @@ def test_a_salvaged_fragment_is_never_planned_from(director_ctx, tracer_span):
     art = run(ctx, clip_set, tracer_span)
     assert art.degraded is True, (
         "planning from a fragment would look like a reasoned one-clip cut")
+
+
+def test_a_reply_that_leaves_nothing_to_cut_falls_back_not_crashes(
+        director_ctx, tracer_span):
+    """Found by the CheckAgent recording of a real run: on the second re-cut
+    the Visual Reviewer had turned down every moment the model named, so no
+    segment could be built - and that raised, failing the production with
+    no video. It is an unusable reply like any other: fall back."""
+    ctx, clip_set = director_ctx
+    ctx.llm = llm_returning_plan(
+        [{"clip_id": "02_lively.mp4", "target_seconds": 5.0,
+          "reason": "busiest material"},
+         {"clip_id": "01_calm.mp4", "target_seconds": 4.0,
+          "reason": "settle"}])
+    every_moment = [{"clip_id": c.clip_id, "start": 0.0,
+                     "end": c.technical.duration + 1.0}
+                    for c in clip_set.clips]
+    request = RevisionRequest(
+        from_attempt=2, target_agent="editing_director",
+        issue="the reviewer turned down every shot", severity="high",
+        constraints={"replace_windows": every_moment})
+
+    art = run(ctx, clip_set, tracer_span, revision=2, request=request)
+
+    assert art.degraded
+    assert "nothing was left to cut" in art.fallback_used
+    assert art.payload.segments, "the fallback must still make an edit"

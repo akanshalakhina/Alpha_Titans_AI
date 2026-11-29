@@ -215,10 +215,24 @@ class EditingDirectorAgent(Agent):
             span.llm(reply.tokens_in, reply.tokens_out, reply.usd)
 
         # ---- 2. build segments, falling back when the model is unusable ---
+        #
+        # A reply can be well formed and still leave nothing to cut: on a
+        # late re-cut the Visual Reviewer may have turned down every moment
+        # the model names, and the rest are already in the edit. That used
+        # to raise, which failed the whole production with no video; it is
+        # an unusable reply like any other, so it takes the same fallback.
+        segments: list[Segment] = []
+        notes: list[str] = []
         if proposal is not None:
             segments, notes = self._segments_from_proposal(
                 span, clip_set, proposal, constraints,
                 screen=self._shot_screen(ctx, span, clip_set, story))
+            if not segments:
+                reject_reason = ("nothing was left to cut from the clips the "
+                                 "model named - each was unusable, already "
+                                 "used, or turned down by the Visual Reviewer")
+                proposal = None
+        if proposal is not None:
             decisions.append(Decision(
                 what="Editing strategy",
                 chose=proposal.get("strategy", "")[:200] or "(none given)",
@@ -240,7 +254,7 @@ class EditingDirectorAgent(Agent):
                 ST.deterministic_plan, ctx.job.build_dir, clip_set,
                 clip_set.target_seconds, "hook", ctx.emit,
                 pool=ctx.pool, job_id=ctx.job.job_id)
-            notes = []
+            # kept: when the model's own picks came to nothing, these say why
             decisions.append(Decision(
                 what="Editing strategy",
                 chose="deterministic planner (sqrt-weighted motion budget)",
@@ -922,8 +936,8 @@ class EditingDirectorAgent(Agent):
                 reason=str(s.get("reason", ""))[:200] or
                        "highest-scoring window of the requested length",
             ))
-        if not segments:
-            raise RuntimeError("the model selected only unusable clips")
+        # An empty list is returned, not raised: the caller falls back to the
+        # deterministic planner, so one unusable reply cannot fail the run.
         return segments, notes
 
     # --------------------------------------------------------- constraints
