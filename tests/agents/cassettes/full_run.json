@@ -1,0 +1,638 @@
+{
+  "meta": {
+    "schema_version": 1,
+    "checkagent_version": "",
+    "recorded_at": "2026-11-29T12:53:34.126036+00:00",
+    "content_hash": "7e3a403b7a7be86ebb8e29a75a1b8b8d255d21f020fe2d66586e755cf12f4087",
+    "test_id": "tests/agents/test_checkagent_replay"
+  },
+  "interactions": [
+    {
+      "id": "be6f9b2cda79ae4f",
+      "sequence": 0,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "gemini-3.1-flash-lite",
+        "body": {
+          "agent": "vision_agent",
+          "n": 0
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\n  \"summary\": \"The footage appears to be a solid, non-transparent color gradient background with no visible content.\",\n  \"subjects\": [],\n  \"actions\": [],\n  \"scene_description\": \"A featureless, blurry color field transitioning from green to red-orange.\",\n  \"interesting_moments\": [],\n  \"hook_score\": 0,\n  \"visual_quality\": 0,\n  \"chosen_window\": null,\n  \"window_rationale\": \"No relevant content is visible in any frame; the clip is completely abstract.\",\n  \"confidence\": 100,\n  \"notes\": \"The video does not contain any footage of a LEGO build or gearbox; it is only a static color gradient.\"\n}",
+          "error": null,
+          "tokens_in": 4647,
+          "tokens_out": 163,
+          "usd": 0.013247,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 4647,
+        "completion_tokens": 163,
+        "duration_ms": 6876.73544883728
+      },
+      "metadata": {
+        "prompt_sha": "7f82535abf727cfa",
+        "prompt_head": "You are analysing frames from ONE clip of a LEGO gearbox build.\n\n4 frames are shown, evenly spaced across a clip that is 6.0 seconds long.\n\nDescribe only what you can actually see. \"unclear\" is far more useful to me\nthan a confident guess.\n",
+        "max_tokens": 1200,
+        "images": 4
+      }
+    },
+    {
+      "id": "ec188dca0a52ca67",
+      "sequence": 1,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "gemini-3.1-flash-lite",
+        "body": {
+          "agent": "vision_agent",
+          "n": 1
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\n  \"summary\": \"A gray mechanical assembly moves across a colorful striped background with an overlay showing a timer and a counter.\",\n  \"subjects\": [\"gray mechanical component\", \"timer display\", \"counter\", \"colored stripes\"],\n  \"actions\": [\"moving\", \"counting\"],\n  \"scene_description\": \"Digital-style overlay with color bars and a moving mechanical part.\",\n  \"interesting_moments\": [\n    {\"at\": 0.0, \"what\": \"The mechanical part is a wide rectangle.\"},\n    {\"at\": 2.0, \"what\": \"The part shifts into a cross shape.\"},\n    {\"at\": 3.7, \"what\": \"The part shifts into a square shape.\"},\n    {\"at\": 5.3, \"what\": \"The part shifts into a vertical bar shape.\"}\n  ],\n  \"hook_score\": 15,\n  \"visual_quality\": 40,\n  \"chosen_window\": 0,\n  \"window_rationale\": \"Captures the clear transitions between the different shapes of the mechanical component.\",\n  \"confidence\": 90,\n  \"notes\": \"The video appears to be a technical or status display rather than a traditional build video.\"\n}",
+          "error": null,
+          "tokens_in": 4647,
+          "tokens_out": 271,
+          "usd": 0.014327,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 4647,
+        "completion_tokens": 271,
+        "duration_ms": 2968.255043029785
+      },
+      "metadata": {
+        "prompt_sha": "09d67b0f1513e363",
+        "prompt_head": "You are analysing frames from ONE clip of a LEGO gearbox build.\n\n4 frames are shown, evenly spaced across a clip that is 6.0 seconds long.\n\nDescribe only what you can actually see. \"unclear\" is far more useful to me\nthan a confident guess.\n",
+        "max_tokens": 1200,
+        "images": 4
+      }
+    },
+    {
+      "id": "d528939005eb1ae8",
+      "sequence": 2,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "openai/gpt-oss-20b",
+        "body": {
+          "agent": "vision_agent",
+          "n": 2
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\"order\":[\"01_calm.mp4\",\"02_lively.mp4\"],\"hook\":null,\"duplicates\":[],\"story\":\"The video opens with a simple gradient background and then transitions to a lively mechanical build against a striped backdrop, featuring a timer and counter.\"}",
+          "error": null,
+          "tokens_in": 337,
+          "tokens_out": 791,
+          "usd": 0.008752,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 337,
+        "completion_tokens": 791,
+        "duration_ms": 2360.5408668518066
+      },
+      "metadata": {
+        "prompt_sha": "df723e6ea811dec3",
+        "prompt_head": "Here are descriptions of 2 clips from one shoot of a LEGO gearbox build,\neach already analysed.\n\n- 01_calm.mp4: The footage appears to be a solid, non-transparent color gradient background with no visible content. | subjects: - | hook 0 | q",
+        "max_tokens": 800,
+        "images": 0
+      }
+    },
+    {
+      "id": "23e90ef427f30e64",
+      "sequence": 3,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "openai/gpt-oss-20b",
+        "body": {
+          "agent": "content_strategy",
+          "n": 0
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\"audience\":\"LEGO enthusiasts and hobbyists who enjoy quick, visually engaging build showcases\",\"objective\":\"Deliver a concise, visually dynamic highlight of a LEGO gearbox build, reinforcing the build’s progression and mechanical intrigue within 10 seconds\",\"central_topic\":\"LEGO gearbox assembly\",\"core_angle\":\"Show the gearbox in motion, underscoring its mechanical complexity and time efficiency\",\"hook\":{\"clip_id\":\"02_lively.mp4\",\"description\":\"A gray mechanical assembly moves across a colorful striped background while a timer and counter display progress\",\"why\":\"Dynamic movement and time cues immediately capture attention and suggest a fast-paced build process\"},\"narrative_direction\":\"Introduce a gradient backdrop, transition to the lively gearbox build in motion, punctuate with timer and counter visuals, and end with a concise caption summarizing the build\",\"key_points\":[{\"point\":\"Present the gearbox as a moving, functional assembly\",\"support\":\"vision\",\"evidence_urls\":[],\"clip_ids\":[\"02_lively.mp4\"]},{\"point\":\"Illustrate build progress with timer and counter\",\"support\":\"vision\",\"evidence_urls\":[],\"clip_ids\":[\"02_lively.mp4\"]},{\"point\":\"Add clear captions to explain key steps quickly\",\"support\":\"vision\",\"evidence_urls\":[],\"clip_ids\":[\"02_lively.mp4\"]}],\"clip_priorities\":[{\"clip_id\":\"02_lively.mp4\",\"priority\":1,\"role\":\"hook\",\"why\":\"Shows dynamic assembly and time cues that set the tone for the entire video\"},{\"clip_id\":\"01_calm.mp4\",\"priority\":2,\"role\":\"support\",\"why\":\"Provides a neutral background for captions and smooth transition\"}],\"pacing\":\"fast\",\"pacing_rationale\":\"The short 10‑second format demands quick cuts and rapid visual information to retain viewer attention\",\"engagement_strategy\":\"Use motion, time indicators, and concise captions to maintain interest and convey complexity within a tight timeframe\",\"risks\":[\"The gradient background in 01_calm may appear empty and unengaging if not used creatively\",\"Lack of detailed build steps may leave viewers wanting more depth\",\"Too rapid pacing could confuse viewers unfamiliar with gearboxes\"],\"limitations\":[\"Unable to determine specific build steps or audience preferences from provided footage\",\"No research URLs or statistical data are available\",\"Cannot verify how captions will be integrated\"],\"confidence\":0.4}",
+          "error": null,
+          "tokens_in": 1032,
+          "tokens_out": 1040,
+          "usd": 0.01298,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 1032,
+        "completion_tokens": 1040,
+        "duration_ms": 1747.2217082977295
+      },
+      "metadata": {
+        "prompt_sha": "912f53694d6793a0",
+        "prompt_head": "You are the content strategist for a short video.\n\nYour job is to decide WHAT this video should communicate - the audience, the\nangle, the points worth making. You do NOT decide how it is cut. Someone else\nowns the edit, and they are good a",
+        "max_tokens": 1800,
+        "images": 0
+      }
+    },
+    {
+      "id": "5ceeca663613fe49",
+      "sequence": 4,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "openai/gpt-oss-20b",
+        "body": {
+          "agent": "story",
+          "n": 0
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\n  \"logline\": \"A LEGO gearbox bursts to life on a gradient backdrop, racing through its assembly in ten seconds while a timer and counter chronicle the build’s speed and complexity.\",\n  \"hook\": \"A gray rectangle slides into view, instantly rotating against a colorful striped background, its motion punctuated by a ticking timer that signals the build is underway.\",\n  \"setup\": \"A smooth gradient fades in, offering a neutral canvas that frames the impending mechanical spectacle.\",\n  \"progression\": \"The gearbox parts shift through cross, square, and vertical bar shapes, each transformation tracked by a rising timer and counter, visually mapping the build’s rapid progression.\",\n  \"payoff\": \"The final vertical bar locks into place, the gearbox moves in full motion, and the timer clicks off, revealing a compact, efficiently assembled mechanism.\",\n  \"ending\": \"The screen gently reverts to the gradient backdrop, the counter settles, and a concise caption summarises the build—quick, dynamic, and mechanically intricate.\",\n  \"themes\": [\"mechanical complexity\", \"time efficiency\", \"visual dynamism\", \"build progression\", \"engineering marvel\"],\n  \"beats\": [\n    {\n      \"role\": \"hook\",\n      \"clip_id\": \"02_lively.mp4\",\n      \"moment_ref\": 0,\n      \"narrative\": \"A wide gray rectangle glides into frame, immediately beginning to rotate against the striped background while a timer starts, grabbing the viewer’s eye with dynamic motion.\",\n      \"why\": \"It immediately showcases motion and time cues, capturing attention in the first seconds.\",\n      \"support\": \"vision\",\n      \"evidence_urls\": []\n    },\n    {\n      \"role\": \"setup\",\n      \"clip_id\": \"01_calm.mp4\",\n      \"moment_ref\": null,\n      \"narrative\": \"A subtle gradient backdrop fades in, setting a calm, neutral stage that frames the upcoming build.\",\n      \"why\": \"It provides visual context and a clean canvas before the action starts.\",\n      \"support\": \"vision\",\n      \"evidence_urls\": []\n    },\n    {\n      \"role\": \"develop\",\n      \"clip_id\": \"02_lively.mp4\",\n      \"moment_ref\": 1,\n      \"narrative\": \"The part morphs into a cross shape, the timer climbs, and the counter ticks upward—illustrating the first major step of the gearbox assembly.\",\n      \"why\": \"It demonstrates the build’s progression and the role of time cues.\",\n      \"support\": \"vision\",\n      \"evidence_urls\": []\n    },\n    {\n      \"role\": \"develop\",\n      \"clip_id\": \"02_lively.mp4\",\n      \"moment_ref\": 2,\n      \"narrative\": \"A swift transition to a square shape continues the motion, with timer and counter reflecting the ongoing assembly.\",\n      \"why\": \"It keeps the build momentum visible and ties each movement to the time indicators.\",\n      \"support\": \"vision\",\n      \"evidence_urls\": []\n    },\n    {\n      \"role\": \"develop\",\n      \"clip_id\": \"02_lively.mp4\",\n      \"moment_ref\": 3,\n      \"narrative\": \"The final shift to a vertical bar locks the gearbox together; the timer stops and the counter reaches its final count, completing the build.\",\n      \"why\": \"It marks the culmination of the assembly and the end of the timer’s race.\",\n      \"support\": \"vision\",\n      \"evidence_urls\": []\n    },\n    {\n      \"role\": \"payoff\",\n      \"clip_id\": \"02_lively.mp4\",\n      \"moment_ref\": 3,\n      \"narrative\": \"The gearbox operates in full motion, showcasing its mechanical complexity and the efficiency of the build process.\",\n      \"why\": \"It",
+          "error": null,
+          "tokens_in": 1112,
+          "tokens_out": 3000,
+          "usd": 0.03278,
+          "stop_reason": "length"
+        },
+        "prompt_tokens": 1112,
+        "completion_tokens": 3000,
+        "duration_ms": 6060.632228851318
+      },
+      "metadata": {
+        "prompt_sha": "e1121debb65ef349",
+        "prompt_head": "You are the story editor for a short video.\n\nThe strategy below already decided WHAT this video is about. Your job is the\nshape it takes: what opens it, what sets it up, what builds, what pays off,\nand how it ends. You do NOT decide how it ",
+        "max_tokens": 3000,
+        "images": 0
+      }
+    },
+    {
+      "id": "d15659fa1946ef41",
+      "sequence": 5,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "openai/gpt-oss-20b",
+        "body": {
+          "agent": "story",
+          "n": 1
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\"logline\":\"A fast‑paced LEGO gearbox assembly unfolds on a gradient backdrop, showcasing its mechanical complexity and time efficiency in ten seconds.\",\"hook\":\"The video opens with the gray gearbox sliding across a colorful striped background, timer ticking and parts shifting into shape.\",\"setup\":\"A calm gradient background sets the stage before the mechanical build takes center stage.\",\"progression\":\"The assembly morphs through shapes, with a timer and counter tracking progress, showcasing its mechanical intricacy.\",\"payoff\":\"The finished gearbox, fully assembled and timed, demonstrates speed and complexity.\",\"ending\":\"The build ends with a concise caption summarizing the gearbox and its build time against a gradient fade.\",\"themes\":[\"Engineering Precision\",\"Mechanical Ingenuity\"],\"beats\":[{\"role\":\"setup\",\"clip_id\":\"01_calm.mp4\",\"moment_ref\":null,\"narrative\":\"Soft gradient fades in, establishing a clean, neutral backdrop before the build commences.\",\"why\":\"Sets a calm, anticipatory tone that frames the ensuing motion.\",\"support\":\"vision\",\"evidence_urls\":[\"01_calm.mp4\"]},{\"role\":\"hook\",\"clip_id\":\"02_lively.mp4\",\"moment_ref\":0,\"narrative\":\"A wide gray rectangle glides onto a striped background, timer counts down and counter ticks, drawing immediate attention.\",\"why\":\"The dynamic movement and time cues immediately capture interest and imply a fast‑paced process.\",\"support\":\"vision\",\"evidence_urls\":[\"02_lively.mp4\"]},{\"role\":\"develop\",\"clip_id\":\"02_lively.mp4\",\"moment_ref\":1,\"narrative\":\"The rectangle morphs into a cross shape, adding layers of mechanical complexity while the timer continues ticking.\",\"why\":\"Shows the first transformation, emphasizing the gearbox’s intricate assembly.\",\"support\":\"vision\",\"evidence_urls\":[\"02_lively.mp4\"]},{\"role\":\"develop\",\"clip_id\":\"02_lively.mp4\",\"moment_ref\":2,\"narrative\":\"The cross shifts into a square, further building the mechanism while the counter increments, underscoring progress.\",\"why\":\"Continues to illustrate step‑by‑step construction and mechanical depth.\",\"support\":\"vision\",\"evidence_urls\":[\"02_lively.mp4\"]},{\"role\":\"payoff\",\"clip_id\":\"02_lively.mp4\",\"moment_ref\":3,\"narrative\":\"The square turns into a vertical bar, completing the gearbox; the timer stops, counter shows final piece count, and a concise caption appears.\",\"why\":\"Provides the promised demonstration of a fully functioning gearbox and its build metrics.\",\"support\":\"vision\",\"evidence_urls\":[\"02_lively.mp4\"]},{\"role\":\"ending\",\"clip_id\":\"01_calm.mp4\",\"moment_ref\":null,\"narrative\":\"The gradient fades, leaving the caption visible, neatly closing the 10‑second showcase.\",\"why\":\"Offers a clean visual resolution and reinforces the build’s summary.\",\"support\":\"vision\",\"evidence_urls\":[\"01_calm.mp4\"]}],\"risks\":[\"Rapid cuts may confuse viewers; unclear captions could hinder comprehension; low contrast could obscure mechanical details\"],\"limitations\":[\"Exact build time, number of pieces, and specific mechanical functions are unknown\"],\"confidence\":0.6}",
+          "error": null,
+          "tokens_in": 1136,
+          "tokens_out": 1917,
+          "usd": 0.02201,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 1136,
+        "completion_tokens": 1917,
+        "duration_ms": 25845.237016677856
+      },
+      "metadata": {
+        "prompt_sha": "e1121debb65ef349",
+        "prompt_head": "You are the story editor for a short video.\n\nThe strategy below already decided WHAT this video is about. Your job is the\nshape it takes: what opens it, what sets it up, what builds, what pays off,\nand how it ends. You do NOT decide how it ",
+        "max_tokens": 4000,
+        "images": 0
+      }
+    },
+    {
+      "id": "ab006aed60e94750",
+      "sequence": 6,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "openai/gpt-oss-20b",
+        "body": {
+          "agent": "voiceover",
+          "n": 0
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\n  \"voice\": \"energetic\",\n  \"voice_rationale\": \"The narration needs to match the rapid, visually driven pace of a 10‑second LEGO build, sparking enthusiasm and keeping viewers engaged.\",\n  \"audience\": \"LEGO enthusiasts and hobbyists who enjoy quick, visually engaging build showcases\",\n  \"segments\": [\n    {\n      \"beat_index\": 1,\n      \"text\": \"Ready to see a gearbox in motion?\",\n      \"tone\": \"energetic\",\n      \"note\": \"slight pause after the line to let the gradient settle\",\n      \"evidence_urls\": []\n    },\n    {\n      \"beat_index\": 2,\n      \"text\": \"Here it rolls in—timer ticking, parts aligning.\",\n      \"tone\": \"energetic\",\n      \"note\": \"quick breath to match the glide\",\n      \"evidence_urls\": []\n    },\n    {\n      \"beat_index\": 3,\n      \"text\": \"Now it transforms into a cross—layers revealing complexity.\",\n      \"tone\": \"energetic\",\n      \"note\": \"maintain the brisk pace\",\n      \"evidence_urls\": []\n    },\n    {\n      \"beat_index\": 4,\n      \"text\": \"Shift to a square—more gears, more precision.\",\n      \"tone\": \"energetic\",\n      \"note\": \"short, punchy delivery\",\n      \"evidence_urls\": []\n    },\n    {\n      \"beat_index\": 5,\n      \"text\": \"Final shape: a vertical bar, timer stops, count settles.\",\n      \"tone\": \"energetic\",\n      \"note\": \"emphasize the final count briefly\",\n      \"evidence_urls\": []\n    },\n    {\n      \"beat_index\": 6,\n      \"text\": \"Build complete, 10 seconds, 30 pieces—speed meets precision.\",\n      \"tone\": \"energetic\",\n      \"note\": \"let the line linger as the gradient fades\",\n      \"evidence_urls\": []\n    }\n  ],\n  \"delivery_notes\": [\n    \"Keep the energy level high throughout; match the speed of the visual cues.\",\n    \"Sync the emphasis on the timer and counter with the corresponding on‑screen motion.\",\n    \"Ensure pauses are only where the beat itself provides a natural pause.\"\n  ],\n  \"risks\": [\n    \"Narration could outpace or clash with the rapid visual changes.\",\n    \"Too much information may overwhelm viewers in just 10 seconds.\",\n    \"If the timer or counter values are not accurate, the audience may feel misled.\"\n  ],\n  \"limitations\": [\n    \"Exact part counts and precise build time are not provided; estimates are generalized.\",\n    \"No external sources or URLs are available to reference specific details.\",\n    \"The script assumes the visual cues align perfectly with the spoken words.\"\n  ],\n  \"confidence\": 0.85\n}",
+          "error": null,
+          "tokens_in": 1233,
+          "tokens_out": 1322,
+          "usd": 0.016303,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 1233,
+        "completion_tokens": 1322,
+        "duration_ms": 45436.71679496765
+      },
+      "metadata": {
+        "prompt_sha": "0b94d651c82ef8fb",
+        "prompt_head": "You are writing the narration for a short video.\n\nThe story below is already decided - the beats, their order, and which clip\neach one sits on. Your job is the words spoken over them. You do NOT decide\nhow it is cut, how long anything is on",
+        "max_tokens": 2000,
+        "images": 0
+      }
+    },
+    {
+      "id": "9795dc5b6ddbe37d",
+      "sequence": 7,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "openai/gpt-oss-20b",
+        "body": {
+          "agent": "music",
+          "n": 0
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\"mood\":\"energetic\",\"mood_rationale\":\"The build unfolds in 10 seconds with fast cuts, mechanical complexity and a countdown – an energetic mood matches the rapid visual rhythm and conveys excitement.\",\"tempo_feel\":\"driving\",\"sonic_direction\":\"Bright, syncopated synth arpeggios with punchy percussion that build momentum without drowning narration.\",\"instrumentation\":[\"synth stabs\",\"electronic arpeggios\",\"tight kick drum\",\"high‑hat rolls\",\"sub bass\",\"ambient pad (low presence)\"],\"energy_arc\":\"Start subdued, grow steadily to a high point during payoff, then taper off for the final fade.\",\"avoid\":[\"ambient or lofi textures that slow the pace\",\"heavy cinematic swells\",\"overly long sustain on notes that clash with speech\"],\"sections\":[{\"beat_index\":1,\"energy\":\"low\",\"intent\":\"Provide a subtle backdrop, keeping the focus on the spoken setup; minimal melodic activity.\"},{\"beat_index\":2,\"energy\":\"building\",\"intent\":\"Introduce rhythmic drive as the rectangle glides, layering a simple pulse to match the visual motion.\"},{\"beat_index\":3,\"energy\":\"steady\",\"intent\":\"Maintain the pulse while adding a light arpeggio to illustrate morphing into cross shape; avoid loud peaks.\"},{\"beat_index\":4,\"energy\":\"building\",\"intent\":\"Increase rhythmic density, syncopated hi‑hat to match timer ticks, but keep volume modest to not mask narration.\"},{\"beat_index\":5,\"energy\":\"peak\",\"intent\":\"Reach a concise high point as the vertical bar forms, then quickly resolve to a quiet pad for caption display.\"},{\"beat_index\":6,\"energy\":\"falling\",\"intent\":\"Fade out percussion, leave a lingering pad to keep the caption legible.\"}],\"narration_notes\":[\"Reduce or mute the bed during spoken sections; use low-level ambient pad under speech, allowing narration to cut through.\"],\"risks\":[\"musical clutter drowning the voice\",\"overly long sustained notes overlapping counter ticks\",\"lack of contrast between beats\"],\"limitations\":[\"cannot specify exact instrument timbres or effects beyond general categories\"],\"confidence\":0.8}",
+          "error": null,
+          "tokens_in": 1091,
+          "tokens_out": 734,
+          "usd": 0.010068,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 1091,
+        "completion_tokens": 734,
+        "duration_ms": 14750.65279006958
+      },
+      "metadata": {
+        "prompt_sha": "32753eb93fac6613",
+        "prompt_head": "You are directing the music for a short video.\n\nThe story and the narration are already decided. Your job is what it sounds\nlike underneath them. You do NOT choose the track, the tempo, the cut, or when\nanything happens - those are measured",
+        "max_tokens": 1600,
+        "images": 0
+      }
+    },
+    {
+      "id": "f42756609a8975bd",
+      "sequence": 8,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "openai/gpt-oss-20b",
+        "body": {
+          "agent": "animation",
+          "n": 0
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\n  \"visual_style\": \"Clean, high contrast with subtle gradient and mechanical focus\",\n  \"pacing_feel\": \"Fast‑paced with tight visual emphasis on moving parts\",\n  \"directions\": [\n    {\n      \"beat_index\": 1,\n      \"emphasis\": \"context\",\n      \"caption_intent\": \"none\",\n      \"intent\": \"Establish a neutral backdrop to allow the assembly to pop\"\n    },\n    {\n      \"beat_index\": 2,\n      \"emphasis\": \"subject\",\n      \"caption_intent\": \"none\",\n      \"intent\": \"Draw immediate attention to the rectangle and timer\",\n      \"overlay\": {\n        \"asset\": \"sparkle.png\",\n        \"anchor\": \"center\",\n        \"scale_pct\": 30,\n        \"hold\": \"full\"\n      }\n    },\n    {\n      \"beat_index\": 3,\n      \"emphasis\": \"subject\",\n      \"caption_intent\": \"none\",\n      \"intent\": \"Highlight the morphing cross shape as complexity increases\"\n    },\n    {\n      \"beat_index\": 4,\n      \"emphasis\": \"subject\",\n      \"caption_intent\": \"none\",\n      \"intent\": \"Show the square transition emphasizing building progress\"\n    },\n    {\n      \"beat_index\": 5,\n      \"emphasis\": \"subject\",\n      \"caption_intent\": \"short_label\",\n      \"intent\": \"Conclude the gearbox with final shape and count; add a concise caption\"\n    },\n    {\n      \"beat_index\": 6,\n      \"emphasis\": \"context\",\n      \"caption_intent\": \"none\",\n      \"intent\": \"Fade out the gradient, leaving the caption in view\"\n    }\n  ],\n  \"unsupported_requests\": [],\n  \"risks\": [\"The gradient background may be too bland for quick visual impact\", \"The timer overlay could compete with the mechanical focus if too large\"],\n  \"limitations\": [\"No information on exact placement or sizing of overlay or caption beyond allowed fields\"],\n  \"confidence\": 0.7\n}",
+          "error": null,
+          "tokens_in": 1241,
+          "tokens_out": 569,
+          "usd": 0.008792,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 1241,
+        "completion_tokens": 569,
+        "duration_ms": 20465.893745422363
+      },
+      "metadata": {
+        "prompt_sha": "673bbf75492be4f8",
+        "prompt_head": "You are directing how a short video LOOKS on screen.\n\nThe story is already decided. Your job is what draws the eye in each beat, and\nwhether a beat wants words on screen. You do NOT choose the cut, the timing,\nor how anything is rendered.\n\n",
+        "max_tokens": 1600,
+        "images": 0
+      }
+    },
+    {
+      "id": "073c7b33ee2f63ac",
+      "sequence": 9,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "openai/gpt-oss-20b",
+        "body": {
+          "agent": "transition",
+          "n": 0
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\"style\":\"A brisk, seamless flow that guides the eye through each mechanical transformation while keeping the pacing crisp and engaging\",\"choices\":[{\"from_beat\":1,\"to_beat\":2,\"kind\":\"fade\",\"intent\":\"softly introduce the moving rectangle against the neutral backdrop, easing the viewer into the action\"},{\"from_beat\":2,\"to_beat\":3,\"kind\":\"smoothleft\",\"intent\":\"maintain momentum while the rectangle morphs into a cross, keeping the motion fluid\"},{\"from_beat\":3,\"to_beat\":4,\"kind\":\"wipeleft\",\"intent\":\"highlight the transition from cross to square with a directional shift that reinforces progress\"},{\"from_beat\":4,\"to_beat\":5,\"kind\":\"wipeup\",\"intent\":\"draw attention upward as the square becomes a vertical bar, emphasizing completion\"},{\"from_beat\":5,\"to_beat\":6,\"kind\":\"fade\",\"intent\":\"gradually fade out to the closing gradient, leaving the caption visible and closing the 10‑second showcase\"}],\"unsupported_requests\":[],\"risks\":[\"too many directional wipes may feel disjointed; inconsistent pacing if transitions are too similar\"],\"limitations\":[\"exact duration of each transition not specified, only global setting\"],\"confidence\":0.8}",
+          "error": null,
+          "tokens_in": 1012,
+          "tokens_out": 353,
+          "usd": 0.00606,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 1012,
+        "completion_tokens": 353,
+        "duration_ms": 1742.5165176391602
+      },
+      "metadata": {
+        "prompt_sha": "89424911470abfef",
+        "prompt_head": "You are choosing how each moment of a short video gives way to the\nnext.\n\nThe story is already decided. Your job is the transition at each junction\nbetween consecutive beats - and nothing else.\n\nTHE STORY\n  logline   A fast‑paced LEGO gearb",
+        "max_tokens": 1400,
+        "images": 0
+      }
+    },
+    {
+      "id": "d18614c444e3b57d",
+      "sequence": 10,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "openai/gpt-oss-20b",
+        "body": {
+          "agent": "caption",
+          "n": 0
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\"captions\":[{\"beat\":5,\"text\":\"Final shape\",\"intent\":\"short_label\",\"why\":\"captures key event of the beat directly from narration\"}],\"unsupported_requests\":[],\"risks\":[\"Short caption may feel abrupt\"],\"limitations\":[\"No additional context beyond beat text\"],\"confidence\":0.8}",
+          "error": null,
+          "tokens_in": 692,
+          "tokens_out": 155,
+          "usd": 0.00328,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 692,
+        "completion_tokens": 155,
+        "duration_ms": 15276.868104934692
+      },
+      "metadata": {
+        "prompt_sha": "f9b1f5ad557a7cee",
+        "prompt_head": "You are choosing which words appear ON SCREEN in a short video.\n\nNothing here is written from scratch. Every caption must be words copied\nexactly from the narration or story line of the beat it appears on.\n\nTHE BEATS THAT HAVE ROOM FOR WORD",
+        "max_tokens": 1400,
+        "images": 0
+      }
+    },
+    {
+      "id": "2e011e26404cc57b",
+      "sequence": 11,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "openai/gpt-oss-20b",
+        "body": {
+          "agent": "editing_director",
+          "n": 0
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\"strategy\":\"Start with a gradient backdrop, then showcase the mechanical motion in full with captions overlaid on the lively clip, staying within the 10‑second target.\",\"opening_rationale\":\"The gradient background provides a neutral stage that contrasts with the later dynamic action, ensuring viewer focus on the gearbox movement.\",\"segments\":[{\"clip_id\":\"01_calm.mp4\",\"target_seconds\":4,\"reason\":\"Set a clean gradient backdrop to introduce context before the gearbox action.\"},{\"clip_id\":\"02_lively.mp4\",\"target_seconds\":6,\"reason\":\"Display the gearbox assembly in motion, covering all shape transformations and time cues.\"}],\"rejected\":[]}",
+          "error": null,
+          "tokens_in": 2294,
+          "tokens_out": 1689,
+          "usd": 0.022625,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 2294,
+        "completion_tokens": 1689,
+        "duration_ms": 26734.5449924469
+      },
+      "metadata": {
+        "prompt_sha": "992270901481660a",
+        "prompt_head": "You are the editing director for a short video assembled from the clips below.\n\nEvery figure here was measured from the actual footage:\n  mean_motion   average frame-to-frame luma difference (YDIF). Higher = busier.\n  live_share    share of",
+        "max_tokens": 2600,
+        "images": 0
+      }
+    },
+    {
+      "id": "b0179c500c378009",
+      "sequence": 12,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "gemini-3.1-flash-lite",
+        "body": {
+          "agent": "visual_review",
+          "n": 0
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\"shots\": [{\"score\": 0, \"caption_matches\": null, \"problem\": \"empty gradient background\"}, {\"score\": 3, \"caption_matches\": true, \"problem\": \"subject is obscured by chaotic abstract graphics\"}]}",
+          "error": null,
+          "tokens_in": 2447,
+          "tokens_out": 50,
+          "usd": 0.006618,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 2447,
+        "completion_tokens": 50,
+        "duration_ms": 2145.9860801696777
+      },
+      "metadata": {
+        "prompt_sha": "82eac0f252512fef",
+        "prompt_head": "You are reviewing a finished short video about: A fast‑paced LEGO gearbox assembly unfolds on a gradient backdrop, showcasing its mechanical complexity and time efficiency in ten seconds., shot by shot. There are 2 images, one per shot, in ",
+        "max_tokens": 900,
+        "images": 2
+      }
+    },
+    {
+      "id": "dd51caef9bfa0620",
+      "sequence": 13,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "openai/gpt-oss-20b",
+        "body": {
+          "agent": "editing_director",
+          "n": 1
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\"strategy\":\"Start with the high‑motion 02_lively clip to hook the audience, then finish with a calm gradient from 01_calm to display the caption and close the 10‑second loop.\",\"opening_rationale\":\"02_lively meets the mandatory opening criteria (mean motion ≥5.89, liveliest) and immediately shows dynamic gear movement and timers.\",\"segments\":[{\"clip_id\":\"02_lively.mp4\",\"target_seconds\":6.0,\"reason\":\"Full clip captures the entire build sequence and fulfills opening requirement.\"},{\"clip_id\":\"01_calm.mp4\",\"target_seconds\":4.0,\"reason\":\"Four seconds of the calm gradient provide a neutral backdrop for the final caption and a smooth fade.\"}],\"rejected\":[]}",
+          "error": null,
+          "tokens_in": 2443,
+          "tokens_out": 1271,
+          "usd": 0.018818,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 2443,
+        "completion_tokens": 1271,
+        "duration_ms": 7986.05751991272
+      },
+      "metadata": {
+        "prompt_sha": "197764d790062dd4",
+        "prompt_head": "You are the editing director for a short video assembled from the clips below.\n\nEvery figure here was measured from the actual footage:\n  mean_motion   average frame-to-frame luma difference (YDIF). Higher = busier.\n  live_share    share of",
+        "max_tokens": 2600,
+        "images": 0
+      }
+    },
+    {
+      "id": "fe65ebf7f1e4fd60",
+      "sequence": 14,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "gemini-3.1-flash-lite",
+        "body": {
+          "agent": "visual_review",
+          "n": 1
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\"shots\": [{\"score\": 2, \"caption_matches\": true, \"problem\": \"The main subject is obscured by a distracting, flashing multi-colored interference effect.\"}, {\"score\": 2, \"caption_matches\": null, \"problem\": \"The image is entirely abstract color gradients and does not show the subject.\"}]}",
+          "error": null,
+          "tokens_in": 2439,
+          "tokens_out": 68,
+          "usd": 0.006778,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 2439,
+        "completion_tokens": 68,
+        "duration_ms": 2678.502321243286
+      },
+      "metadata": {
+        "prompt_sha": "8ad6031e2a89d044",
+        "prompt_head": "You are reviewing a finished short video about: A fast‑paced LEGO gearbox assembly unfolds on a gradient backdrop, showcasing its mechanical complexity and time efficiency in ten seconds., shot by shot. There are 2 images, one per shot, in ",
+        "max_tokens": 900,
+        "images": 2
+      }
+    },
+    {
+      "id": "5603a354690cf9d7",
+      "sequence": 15,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "openai/gpt-oss-20b",
+        "body": {
+          "agent": "editing_director",
+          "n": 2
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\"strategy\":\"Open with the liveliest 6‑second clip to meet the opening mean‑motion requirement, then end on the 4‑second neutral gradient to provide a clean backdrop for the caption.\",\"opening_rationale\":\"02_lively.mp4 meets the minimum mean motion (5.89) and is the liveliest clip, satisfying the opening constraints.\",\"segments\":[{\"clip_id\":\"02_lively.mp4\",\"target_seconds\":6.0,\"reason\":\"Full mechanical build with all key transformations, ensuring a dynamic hook and development within the liveliest clip.\"},{\"clip_id\":\"01_calm.mp4\",\"target_seconds\":4.0,\"reason\":\"Neutral gradient background to hold the final caption and provide a smooth fade, filling the remaining time.\"}],\"rejected\":[]}",
+          "error": null,
+          "tokens_in": 2458,
+          "tokens_out": 2517,
+          "usd": 0.031315,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 2458,
+        "completion_tokens": 2517,
+        "duration_ms": 11475.717306137085
+      },
+      "metadata": {
+        "prompt_sha": "bb8d3185569e066c",
+        "prompt_head": "You are the editing director for a short video assembled from the clips below.\n\nEvery figure here was measured from the actual footage:\n  mean_motion   average frame-to-frame luma difference (YDIF). Higher = busier.\n  live_share    share of",
+        "max_tokens": 2600,
+        "images": 0
+      }
+    },
+    {
+      "id": "9bc2b16727037529",
+      "sequence": 16,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "gemini-3.1-flash-lite",
+        "body": {
+          "agent": "visual_review",
+          "n": 2
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\"shots\": [{\"score\": 2, \"caption_matches\": false, \"problem\": \"The image consists of static background patterns, not a LEGO gearbox assembly.\"}, {\"score\": 0, \"caption_matches\": null, \"problem\": \"The image is a plain, featureless gradient with no subject visible.\"}]}",
+          "error": null,
+          "tokens_in": 2439,
+          "tokens_out": 66,
+          "usd": 0.006758,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 2439,
+        "completion_tokens": 66,
+        "duration_ms": 1557.854413986206
+      },
+      "metadata": {
+        "prompt_sha": "8ad6031e2a89d044",
+        "prompt_head": "You are reviewing a finished short video about: A fast‑paced LEGO gearbox assembly unfolds on a gradient backdrop, showcasing its mechanical complexity and time efficiency in ten seconds., shot by shot. There are 2 images, one per shot, in ",
+        "max_tokens": 900,
+        "images": 2
+      }
+    },
+    {
+      "id": "ff545bdab4d84faf",
+      "sequence": 17,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "openai/gpt-oss-20b",
+        "body": {
+          "agent": "thumbnail",
+          "n": 0
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\"choices\":[0,1,2],\"rationale\":\"Frame 0 captures the mechanical assembly transitioning into a cross shape, which is the first dynamic change after the hook. It shows motion, complexity, and the timer/counter overlay, aligning with the brief’s emphasis on motion and time efficiency.\",\"unsupported_requests\":[],\"risks\":[\"If the cross shape is too subtle or the background too busy, viewers may not immediately grasp the mechanical theme. The timer overlay might distract if not clearly visible.\"],\"limitations\":[\"Cannot assess clarity of overlay text or overall visual impact without seeing the actual frame.\"],\"confidence\":0.7}",
+          "error": null,
+          "tokens_in": 890,
+          "tokens_out": 192,
+          "usd": 0.004145,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 890,
+        "completion_tokens": 192,
+        "duration_ms": 626.9612312316895
+      },
+      "metadata": {
+        "prompt_sha": "6a71cadb3b758023",
+        "prompt_head": "You are choosing the THUMBNAIL for a finished short video: the one\nframe that will represent it.\n\nThe video is already cut and rendered. Every option below is a frame that\nvideo actually contains - you choose WHICH, and nothing else.\n\nTHE B",
+        "max_tokens": 900,
+        "images": 0
+      }
+    },
+    {
+      "id": "4b8516c9a0f4bf66",
+      "sequence": 18,
+      "request": {
+        "kind": "llm",
+        "method": "complete",
+        "model": "openai/gpt-oss-20b",
+        "body": {
+          "agent": "title",
+          "n": 0
+        }
+      },
+      "response": {
+        "status": "ok",
+        "body": {
+          "text": "{\"titles\":[\"Gearbox Build in Motion: 10‑Second Mechanical Showcase\"],\"rationale\":\"All title words appear in the provided material: Gearbox, Build, Motion, 10‑Second, Mechanical, Showcase. The title reflects the video’s focus on a quick, dynamic display of a LEGO gearbox assembly, appealing to hobbyists interested in mechanical complexity and time efficiency.\",\"unsupported_requests\":[],\"risks\":[\"If viewers expect a longer or more detailed build, the concise title might understate the content; the use of a dash in \\\"10‑Second\\\" may be interpreted as a typo by some readers.\"],\"limitations\":[\"Unable to confirm exact visual style or pacing beyond the description; cannot gauge whether the title fully captures all audience nuances.\"],\"confidence\":0.9}",
+          "error": null,
+          "tokens_in": 734,
+          "tokens_out": 230,
+          "usd": 0.004135,
+          "stop_reason": "stop"
+        },
+        "prompt_tokens": 734,
+        "completion_tokens": 230,
+        "duration_ms": 16556.931018829346
+      },
+      "metadata": {
+        "prompt_sha": "fd03da5d1730fb1e",
+        "prompt_head": "You are choosing the TITLE for a finished short video.\n\nThe video is already cut and rendered. Everything below describes what it\nactually contains - and nothing else may appear in the title.\n\nWHAT THIS VIDEO IS\n  footage   a LEGO gearbox b",
+        "max_tokens": 2800,
+        "images": 0
+      }
+    }
+  ]
+}

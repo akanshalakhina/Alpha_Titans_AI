@@ -112,6 +112,13 @@ model reply, and survive a failed or unusable one (rate limit, server error,
 cut-off or non-JSON reply) with a degraded result that names its fallback.
 Without CheckAgent that file is skipped.
 
+It also runs `tests/agents/test_checkagent_replay.py`, which replays
+`tests/agents/cassettes/full_run.json` - every Groq and Gemini reply from one
+real production - through the whole graph with no key or network, and fails
+if any agent now takes a different path on those replies. Re-record it after
+changing a prompt on purpose (spends real quota, reads `.env`):
+`AT_RECORD_CASSETTE=1 python -m pytest tests/agents/test_checkagent_replay.py -k record -s`
+
 ## Deployment
 
 The cloud setup lives in [`deploy/cloud/`](deploy/cloud): systemd units for the

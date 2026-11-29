@@ -1,0 +1,151 @@
+{
+  "status": "escalated",
+  "agents": {
+    "clip_analysis": [
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "research": [
+      {
+        "status": "ok",
+        "degraded": true
+      }
+    ],
+    "vision": [
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "content_strategy": [
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "story": [
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "voiceover": [
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "music": [
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "animation": [
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "transition": [
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "caption": [
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "editing_director": [
+      {
+        "status": "ok",
+        "degraded": false
+      },
+      {
+        "status": "ok",
+        "degraded": true
+      },
+      {
+        "status": "ok",
+        "degraded": true
+      }
+    ],
+    "rendering": [
+      {
+        "status": "ok",
+        "degraded": false
+      },
+      {
+        "status": "ok",
+        "degraded": false
+      },
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "visual_review": [
+      {
+        "status": "ok",
+        "degraded": false
+      },
+      {
+        "status": "ok",
+        "degraded": false
+      },
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "critic": [
+      {
+        "status": "ok",
+        "degraded": false
+      },
+      {
+        "status": "ok",
+        "degraded": false
+      },
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "thumbnail": [
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "title": [
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "publishing": [
+      {
+        "status": "ok",
+        "degraded": false
+      }
+    ],
+    "performance_analysis": [
+      {
+        "status": "ok",
+        "degraded": true
+      }
+    ],
+    "learning": [
+      {
+        "status": "ok",
+        "degraded": true
+      }
+    ]
+  }
+}

@@ -84,3 +84,167 @@ def last_run(ctx, agent_id: str, art) -> AgentRun:
              if s.get("agent") == agent_id]
     assert spans, f"{agent_id} wrote no trace span"
     return span_to_run(spans[-1], final_output=art.payload.model_dump())
+
+
+# ------------------------------------------------------ record and replay
+#
+# A whole production shares ONE LLMClient across every agent, so the client
+# cannot tell callers apart by itself. `calling_agent()` reads it off the
+# stack instead: the first frame in an agent module (`agents.story`,
+# `agents.vision_agent`, ...) names the caller. A helper under
+# `agents.tools` - shot_check, say - is credited to the agent that called it,
+# which keeps its calls in that agent's order.
+#
+# Calls are keyed (agent, n): the n-th call that agent made. Not the prompt:
+# prompts carry ffmpeg measurements that differ in the last digit between
+# ffmpeg builds, so a cassette recorded here would never match on CI. The
+# prompt's hash and opening are kept in the metadata, for reading a drift.
+
+import hashlib
+import inspect
+import threading
+import time
+
+from checkagent.replay.cassette import Cassette, RecordedRequest
+from checkagent.replay.engine import (CassetteMismatchError, MatchStrategy,
+                                      ReplayEngine)
+from checkagent.replay.recorder import CassetteRecorder
+
+from agents.tools.llm_tools import LLMClient
+
+_NOT_AGENTS = {"agents.base", "agents.graph", "agents.runner", "agents.teams",
+               "agents.trace", "agents.store", "agents.api", "agents.compat",
+               "agents.artifacts", "agents.render_pool", "agents.scheduler",
+               "agents.mission"}
+
+
+def calling_agent() -> str:
+    for frame in inspect.stack(context=0):
+        mod = frame.frame.f_globals.get("__name__", "")
+        if (mod.startswith("agents.") and not mod.startswith("agents.tools")
+                and mod not in _NOT_AGENTS):
+            return mod.split(".", 1)[1]
+    return "unknown"
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+class _Counter:
+    """(agent) -> how many calls it has made so far. Thread-safe: Vision and
+    Research run side by side."""
+
+    def __init__(self):
+        self._n: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def next(self, agent: str) -> int:
+        with self._lock:
+            n = self._n.get(agent, 0)
+            self._n[agent] = n + 1
+            return n
+
+
+class RecordingLLM(LLMClient):
+    """The real client, with every call written to a CheckAgent cassette."""
+
+    def __init__(self, test_id: str):
+        super().__init__()
+        self.recorder = CassetteRecorder(test_id=test_id)
+        self._count = _Counter()
+        self._lock = threading.Lock()
+        self._depth = threading.local()
+
+    def complete(self, prompt, max_tokens=1600, images=None, retries=None,
+                 effort=None, json_mode=True):
+        # LLMClient.complete calls itself once when a provider refuses JSON
+        # mode (HTTP 400). Only the OUTERMOST call is what the agent sees,
+        # and a replayed transport is asked once, so only that one is taped.
+        depth = getattr(self._depth, "n", 0)
+        if depth:
+            return super().complete(prompt, max_tokens, images, retries,
+                                    effort, json_mode)
+        self._depth.n = 1
+        try:
+            return self._taped(prompt, max_tokens, images, retries, effort,
+                               json_mode)
+        finally:
+            self._depth.n = 0
+
+    def _taped(self, prompt, max_tokens, images, retries, effort, json_mode):
+        agent = calling_agent()
+        n = self._count.next(agent)
+        t0 = time.time()
+        reply = super().complete(prompt, max_tokens, images, retries, effort,
+                                 json_mode)
+        with self._lock:
+            self.recorder.record_llm_call(
+                "complete", {"agent": agent, "n": n},
+                {"text": reply.text, "error": reply.error,
+                 "tokens_in": reply.tokens_in,
+                 "tokens_out": reply.tokens_out, "usd": reply.usd,
+                 "stop_reason": reply.stop_reason},
+                model=(reply.meta or {}).get("model"),
+                prompt_tokens=reply.tokens_in,
+                completion_tokens=reply.tokens_out,
+                duration_ms=(time.time() - t0) * 1000,
+                status="error" if reply.error else "ok",
+                metadata={"prompt_sha": _sha(prompt),
+                          "prompt_head": prompt[:240],
+                          "max_tokens": max_tokens,
+                          "images": len(images or [])})
+        return reply
+
+
+class Replay:
+    """Serves a cassette back through `LLMClient(transport=...)`.
+
+    `mismatches` lists every call the cassette had no answer for; each of
+    those reaches the agent as a failed reply, so it degrades visibly.
+    `drift` lists calls whose prompt hash differs from the recording - a
+    prompt change, or an ffmpeg build that measures differently.
+    """
+
+    def __init__(self, cassette: Cassette):
+        self.engine = ReplayEngine(cassette, strategy=MatchStrategy.SUBSET)
+        self._count = _Counter()
+        self._lock = threading.Lock()
+        self.mismatches: list[tuple[str, int]] = []
+        self.drift: list[tuple[str, int]] = []
+        self.calls: list[tuple[str, int]] = []
+
+    def client(self) -> LLMClient:
+        return LLMClient(transport=self.transport)
+
+    def transport(self, prompt, max_tokens, images=None) -> LLMReply:
+        agent = calling_agent()
+        n = self._count.next(agent)
+        with self._lock:
+            self.calls.append((agent, n))
+            try:
+                hit = self.engine.match(RecordedRequest(
+                    kind="llm", method="complete",
+                    body={"agent": agent, "n": n}))
+            except CassetteMismatchError:
+                hit = None
+            if hit is None:
+                self.mismatches.append((agent, n))
+                return LLMReply(text="", error=f"cassette has no call "
+                                               f"{n} for {agent}")
+            if hit.metadata.get("prompt_sha") != _sha(prompt):
+                self.drift.append((agent, n))
+        b = hit.response.body
+        return LLMReply(text=b.get("text") or "", error=b.get("error"),
+                        tokens_in=b.get("tokens_in") or 0,
+                        tokens_out=b.get("tokens_out") or 0,
+                        usd=b.get("usd") or 0.0,
+                        stop_reason=b.get("stop_reason"),
+                        meta={"provider": "cassette"})
+
+    def unused(self) -> list[tuple[str, int]]:
+        """Recorded calls the replay never asked for, as (agent, n)."""
+        used = self.engine._used                    # noqa: SLF001 - no public view
+        return [(i.request.body["agent"], i.request.body["n"])
+                for k, i in enumerate(self.engine.cassette.interactions)
+                if k not in used]
