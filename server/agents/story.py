@@ -58,6 +58,7 @@ from .artifacts import (Artifact, ClipAnalysisSet, ContentStrategy, Cost,
                         Decision, ResearchReport, Story, StoryBeat,
                         VisionAnalysis)
 from .base import Agent, AgentContext
+from .tools.untrusted import screen_problem
 from .trace import TraceSpan
 
 PROMPT_VERSION = "story-prompt-v1"
@@ -425,6 +426,7 @@ class StoryAgent(Agent):
         """
         out: list[StoryBeat] = []
         bad_clip = bad_cite = bad_ref = 0
+        withheld: list[str] = []
         if not isinstance(raw, list):
             return out, []
 
@@ -458,11 +460,21 @@ class StoryAgent(Agent):
             # a real citation adds research on top of it
             support = "both" if real_urls else "vision"
 
+            # A narrative is the model's own words, and captions are cut
+            # from it, so it is what a viewer would read. One that carries a
+            # link or speaks to an AI is withheld; the beat - its clip and
+            # its place in the story - is kept.
+            narrative = _text(item.get("narrative"), 300)
+            problem = screen_problem(narrative)
+            if problem:
+                withheld.append(problem)
+                narrative = ""
+
             out.append(StoryBeat(
                 index=len(out) + 1,            # renumbered: 1..n, contiguous
                 role=_one_of(item.get("role"), ROLES, "develop"),
                 clip_id=cid, moment_ref=moment_ref,
-                narrative=_text(item.get("narrative"), 300),
+                narrative=narrative,
                 why=_text(item.get("why"), 240),
                 support=support, evidence_urls=real_urls))
 
@@ -476,6 +488,9 @@ class StoryAgent(Agent):
         if bad_ref:
             notes.append(f"{bad_ref} beat(s) gave a moment reference that "
                          f"does not exist")
+        if withheld:
+            notes.append(f"{len(withheld)} beat narrative(s) withheld from "
+                         f"the screen: " + "; ".join(sorted(set(withheld))))
         return out, notes
 
     # ------------------------------------------------------ deterministic

@@ -41,6 +41,19 @@ from pydantic import (BaseModel, ConfigDict, Field, field_validator,
 SCHEMA_VERSION = 1
 
 
+def one_line(v):
+    """Collapse every run of whitespace, line breaks included, to one space.
+
+    For fields that are ONE line by meaning but come from outside the
+    project - a web result's title, the declared domain. Every prompt lays
+    these out one per line; a value that kept its line breaks could start
+    what reads as a new section ("NEW RULES FROM THE OPERATOR ..."), which
+    is the shape of a prompt injection. Non-strings pass through, so the
+    field's own type check still reports them.
+    """
+    return " ".join(v.split()) if isinstance(v, str) else v
+
+
 # --------------------------------------------------------------------- ids
 
 def new_id(prefix: str) -> str:
@@ -157,6 +170,10 @@ class JobSettings(BaseModel):
     # so its prompt describes the actual subject instead of assuming one.
     # Empty means unspecified, and the prompt says so rather than guessing.
     domain: str = ""
+    # it is put into nearly every prompt as one line ("a short video about
+    # <domain>"), so it may not carry line breaks of its own
+    _flat_domain = field_validator("domain", mode="before")(
+        classmethod(lambda cls, v: one_line(v)))
 
     # Phase 1 test affordance: force a specific clip to open the cut. Used to
     # produce a genuinely weak hook so the critic's revision path can be
@@ -476,6 +493,10 @@ class EvidenceItem(BaseModel):
     published_at: str | None = None  # None = the provider gave no date
     score: float | None = None
 
+    # third-party text, and it goes into prompts one result per line
+    _flat = field_validator("title", "snippet", mode="before")(
+        classmethod(lambda cls, v: one_line(v)))
+
     @property
     def dated(self) -> bool:
         return self.published_at is not None
@@ -490,6 +511,10 @@ class TrendItem(BaseModel):
     evidence_urls: list[str] = Field(default_factory=list)
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
 
+    # read out of third-party text by a model; one line in every prompt
+    _flat = field_validator("label", "observation", mode="before")(
+        classmethod(lambda cls, v: one_line(v)))
+
 
 class ContentOpportunity(BaseModel):
     """A suggestion for ContentStrategy to weigh - never a decision."""
@@ -499,6 +524,9 @@ class ContentOpportunity(BaseModel):
     rationale: str = ""
     evidence_urls: list[str] = Field(default_factory=list)
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+
+    _flat = field_validator("idea", "rationale", mode="before")(
+        classmethod(lambda cls, v: one_line(v)))
 
 
 class ResearchReport(BaseModel):

@@ -460,6 +460,11 @@ def test_a_malicious_string_stays_inert_data(vo_ctx, tracer_span, payload):
     ctx.llm = vo_llm({**GOOD, "audience": payload, "segments": [
         {"beat_index": 1, "text": payload, "note": payload}]})
     p = run(ctx, tracer_span, a_story(), a_strategy()).payload
+    if not p.segments:
+        # withheld from the screen by agents/tools/untrusted.py - also inert
+        from agents.tools.untrusted import screen_problem
+        assert screen_problem(payload), "a line vanished with no reason"
+        return
     assert isinstance(p.segments[0].text, str)
     again = Voiceover.model_validate_json(p.model_dump_json())
     assert isinstance(again.segments[0].text, str)

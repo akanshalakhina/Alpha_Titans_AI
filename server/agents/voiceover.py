@@ -54,6 +54,7 @@ import time
 from .artifacts import (Artifact, ContentStrategy, Cost, Decision,
                         NarrationSegment, ResearchReport, Story, Voiceover)
 from .base import Agent, AgentContext
+from .tools.untrusted import screen_problem
 from .trace import TraceSpan
 
 PROMPT_VERSION = "voiceover-prompt-v1"
@@ -380,6 +381,7 @@ class VoiceoverAgent(Agent):
         """
         kept: list[tuple[int, NarrationSegment]] = []
         bad_beat = bad_cite = empty = 0
+        withheld: list[str] = []
         if not isinstance(raw, list):
             return [], []
 
@@ -396,6 +398,12 @@ class VoiceoverAgent(Agent):
             if not text:
                 empty += 1
                 continue                       # a line with no words is noise
+            # spoken, and cut into captions: a line with a link, or one that
+            # speaks to an AI, never reaches a viewer
+            problem = screen_problem(text)
+            if problem:
+                withheld.append(problem)
+                continue
 
             urls = [u for u in (item.get("evidence_urls") or [])
                     if isinstance(u, str)][:4]
@@ -427,6 +435,9 @@ class VoiceoverAgent(Agent):
                          f"exist and were dropped")
         if empty:
             notes.append(f"{empty} line(s) carried no words and were dropped")
+        if withheld:
+            notes.append(f"{len(withheld)} line(s) withheld from the screen: "
+                         + "; ".join(sorted(set(withheld))))
         if bad_cite:
             notes.append(f"{bad_cite} line(s) cited a url that was never "
                          f"retrieved")
