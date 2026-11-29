@@ -308,3 +308,56 @@ def test_the_why_summary_says_only_what_its_findings_say(llm):
     v = _verdict("why", run, llm)
     _record("why", f"summary of {len(ids)} finding(s)", v)
     assert v.verdict != Verdict.FAIL, f"{v.reasoning} {v.trials[0].reasoning}"
+
+
+# ---------------------------------------------- the CURRENT prompt, live
+#
+# The tests above judge narration as it was written at the time. This one
+# writes it again NOW, with today's Voiceover prompt, from the same saved
+# story, strategy and research - so a prompt change can be judged before
+# and after on identical inputs.
+
+def _stored(job, kind, model):
+    p, _ = _latest(sqlite3.connect(STATE_DB), job, kind)
+    return model.model_validate(p) if p else None
+
+
+def test_narration_written_now_holds_up(llm, monkeypatch, director_ctx,
+                                        tracer_span):
+    from agents.artifacts import ContentStrategy, ResearchReport, Story
+    from agents.tools.llm_tools import LLMClient
+    from agents.voiceover import VoiceoverAgent
+
+    ctx, _cs = director_ctx
+    failed = []
+    for i, job in enumerate(_jobs()):
+        story = _stored(job, "Story", Story)
+        # the writer, not the judge: undo judge_llm's model switch for this
+        # one call, then put it back
+        writer = use_project_models(monkeypatch)
+        ctx.job = ctx.job.model_copy(update={
+            "settings": ctx.job.settings.model_copy(
+                update={"domain": story.domain})})
+        ctx.llm = LLMClient()
+        with tracer_span(ctx, "voiceover") as span:
+            art = VoiceoverAgent().execute(
+                ctx, span, story=story,
+                strategy=_stored(job, "ContentStrategy", ContentStrategy),
+                research=_stored(job, "ResearchReport", ResearchReport),
+                revision=i)                # one store, one revision per job
+        lines = [s.text for s in art.payload.segments]
+        print(f"\n[narration now] {job} ({writer.get('AT_LLM_MODEL')}): "
+              f"{lines}")
+        judge = judge_llm(monkeypatch)
+
+        m = _material(job)
+        v = asyncio.run(compute_verdict(
+            RubricJudge(rubric=RUBRICS["narration"], llm=judge,
+                        model_name=judge.model),
+            _runs_for("narration", {**m, "narration": lines}),
+            num_trials=TRIALS, threshold=THRESHOLD))
+        _record("narration-now", job, v)
+        _REPORT["results"][-1]["lines"] = lines
+        if art.degraded or v.verdict == Verdict.FAIL:
+            failed.append(f"{job}: degraded={art.degraded} {v.reasoning}")
+    assert not failed, "\n".join(failed)
