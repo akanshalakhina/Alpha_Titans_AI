@@ -57,7 +57,7 @@ from .base import Agent, AgentContext
 from .tools.untrusted import screen_problem
 from .trace import TraceSpan
 
-PROMPT_VERSION = "voiceover-prompt-v1"
+PROMPT_VERSION = "voiceover-prompt-v2"
 MAX_SEGMENTS = 12
 MAX_LIST = 8
 MAX_WORDS_PER_SEGMENT = 60
@@ -91,6 +91,14 @@ RULES - these are checked after you reply, not taken on trust
 - Do NOT state statistics, view counts, dates or events. If the evidence
   above does not say it, you do not know it. A line citing a url not listed
   above will have that citation stripped.
+- Say only what the beat says HAPPENS. You cannot see the footage; the beat
+  is all you know of it. Do not give the build an ability, an outcome or a
+  purpose the beat does not state: if a beat says it rolls or glides, it
+  does not fly, lift off or take to the air, and a propeller that spins is
+  not "ready for flight". Do not promise what comes next.
+- Plain words over hype. No "magic", "dream", "adventure", "wonder",
+  "promise of ...", "endless ..." or "ready for action" - describe the
+  thing on screen instead.
 - Keep lines speakable: short sentences, roughly {max_words} words or fewer
   each. Silence is allowed - a beat that plays better without words should
   simply have no segment.
