@@ -426,3 +426,126 @@ def test_a_reply_that_leaves_nothing_to_cut_falls_back_not_crashes(
     assert art.degraded
     assert "nothing was left to cut" in art.fallback_used
     assert art.payload.segments, "the fallback must still make an edit"
+
+
+# ------------------------------------------- the opening lands on the hook
+
+from types import SimpleNamespace as _NS  # noqa: E402
+
+from agents.artifacts import ClipAnalysisSet  # noqa: E402
+from conftest import make_clip_analysis  # noqa: E402
+
+
+class _Span:
+    def __init__(self):
+        self.tools, self.notes = [], []
+
+    def tool(self, name, **kw):
+        self.tools.append((name, kw))
+
+    def note(self, text):
+        self.notes.append(text)
+
+
+def _quiet_then_busy(duration=60.0):
+    """Motion peaks at 5-11s; the hook moment is elsewhere, at 40s."""
+    series = [1.0] * int(duration * 10)
+    for i in range(50, 110):
+        series[i] = 20.0
+    clip = make_clip_analysis("a.mp4", duration=duration, series=series)
+    return clip, ClipAnalysisSet(clips=[clip], orientation="horizontal",
+                                 canvas=(1280, 720), target_seconds=10.0)
+
+
+PROPOSAL = {"segments": [{"clip_id": "a.mp4", "target_seconds": 4.0,
+                          "reason": "hook"},
+                         {"clip_id": "a.mp4", "target_seconds": 4.0,
+                          "reason": "more"}]}
+
+
+def test_the_opening_starts_at_the_moment_the_hook_is_about():
+    """Seen on a real production: chosen by motion, the opening landed two
+    seconds before the projected figure appeared, on a cluttered shelf."""
+    _clip, cs = _quiet_then_busy()
+    span = _Span()
+    segs, notes = EditingDirectorAgent()._segments_from_proposal(
+        span, cs, PROPOSAL, {}, hook=("a.mp4", 40.0, "the figure appears"))
+    assert segs[0].start == 39.5 and segs[0].end == 43.5
+    assert any(t == "select.hook_opening" for t, _ in span.tools)
+    assert any("hook moment" in n for n in notes)
+    # only the opening is anchored; the next cut is chosen as before
+    assert not (39.5 <= segs[1].start < 43.5)
+
+
+def test_without_a_hook_moment_the_opening_is_chosen_as_before():
+    _clip, cs = _quiet_then_busy()
+    before, _ = EditingDirectorAgent()._segments_from_proposal(
+        _Span(), cs, PROPOSAL, {})
+    assert before[0].start < 12.0            # the busiest stretch, 5-11s
+
+
+def test_a_revision_with_rules_for_the_opening_owns_it():
+    _clip, cs = _quiet_then_busy()
+    segs, _ = EditingDirectorAgent()._segments_from_proposal(
+        _Span(), cs, PROPOSAL, {"opening_min_mean_ydif": 5.0},
+        hook=("a.mp4", 40.0, "x"))
+    assert segs[0].start != 39.5
+
+
+def test_a_rejected_hook_window_is_never_reused():
+    _clip, cs = _quiet_then_busy()
+    segs, _ = EditingDirectorAgent()._segments_from_proposal(
+        _Span(), cs, PROPOSAL,
+        {"replace_windows": [{"clip_id": "a.mp4", "start": 38.0,
+                              "end": 44.0}]},
+        hook=("a.mp4", 40.0, "x"))
+    assert not (segs[0].start < 44.0 and 38.0 < segs[0].end)
+
+
+def test_a_hook_near_the_end_still_gets_a_full_window():
+    _clip, cs = _quiet_then_busy()
+    segs, _ = EditingDirectorAgent()._segments_from_proposal(
+        _Span(), cs, PROPOSAL, {}, hook=("a.mp4", 59.0, "x"))
+    assert segs[0].end == 60.0 and segs[0].duration == 4.0
+
+
+def test_the_hook_moment_comes_from_the_story_and_vision():
+    moments = [_NS(at=12.0, what="a"), _NS(at=23.5, what="the figure")]
+    vision = _NS(for_clip=lambda c: _NS(interesting_moments=moments)
+                 if c == "a.mp4" else None)
+    beat = _NS(role="hook", clip_id="a.mp4", moment_ref=1)
+    story = _NS(beats=[beat], beat_for=lambda r: beat if r == "hook" else None)
+    hm = EditingDirectorAgent._hook_moment
+    assert hm(story, vision) == ("a.mp4", 23.5, "the figure")
+    assert hm(None, vision) is None
+    assert hm(_NS(beats=[_NS(role="hook", clip_id="a.mp4", moment_ref=None)],
+                  beat_for=lambda r: None), vision) is None
+    assert hm(_NS(beats=[_NS(role="hook", clip_id="a.mp4", moment_ref=9)],
+                  beat_for=lambda r: None), vision) is None
+
+
+def test_the_shot_check_looks_around_the_hook_and_its_pick_is_used():
+    """Vision's time is only as fine as its frame sampling (20.0s one run,
+    23.5s the next, for a figure that appears at ~22.5s), so the shot check
+    looks inside a band around it - never outside - and its pick is kept."""
+    _clip, cs = _quiet_then_busy()
+    calls = []
+
+    def screen(clip, want, taken, purpose):
+        calls.append(list(taken))
+        # the opening is the first call; later cuts get the usual search
+        return (41.0, 45.0, 3.0, ["looked"]) if len(calls) == 1 else None
+
+    segs, _ = EditingDirectorAgent()._segments_from_proposal(
+        _Span(), cs, PROPOSAL, {}, screen=screen, hook=("a.mp4", 40.0, "x"))
+    assert (segs[0].start, segs[0].end) == (41.0, 45.0)
+    # everything outside 37s..44s was closed to it
+    assert (0.0, 37.0) in calls[0] and (44.0, 60.0) in calls[0]
+
+
+def test_when_the_shot_check_cannot_decide_the_anchored_start_is_used():
+    _clip, cs = _quiet_then_busy()
+    segs, _ = EditingDirectorAgent()._segments_from_proposal(
+        _Span(), cs, PROPOSAL, {}, screen=lambda *a: None,
+        hook=("a.mp4", 40.0, "x"))
+    assert segs[0].start == 39.5

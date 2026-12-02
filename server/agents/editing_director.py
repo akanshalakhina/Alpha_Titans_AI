@@ -62,6 +62,14 @@ from .tools import select_tools as ST
 from .tools.llm_tools import LLMReply
 from .trace import TraceSpan
 
+# How far before the hook moment the opening starts: enough to land on it,
+# not so much that the first second is something else.
+HOOK_LEAD_S = 0.5
+# The stretch around Vision's time for the hook that the shot check looks
+# inside, since that time is only as fine as Vision's frame sampling.
+HOOK_BAND_BEFORE_S = 3.0
+HOOK_BAND_AFTER_S = 4.0
+
 PROMPT = """You are the editing director for a short video assembled from the clips below.
 
 Every figure here was measured from the actual footage:
@@ -226,7 +234,8 @@ class EditingDirectorAgent(Agent):
         if proposal is not None:
             segments, notes = self._segments_from_proposal(
                 span, clip_set, proposal, constraints,
-                screen=self._shot_screen(ctx, span, clip_set, story))
+                screen=self._shot_screen(ctx, span, clip_set, story),
+                hook=self._hook_moment(story, vision))
             if not segments:
                 reject_reason = ("nothing was left to cut from the clips the "
                                  "model named - each was unusable, already "
@@ -873,9 +882,54 @@ class EditingDirectorAgent(Agent):
                              ctx.job.settings.framing, about)
         return screen
 
+    @staticmethod
+    def _hook_moment(story, vision) -> tuple[str, float, str] | None:
+        """(clip, time, what) of the moment the story's hook points at.
+
+        The hook beat names one of Vision's moments by index; Vision saw it
+        and timed it. None when either is missing - the opening is then
+        chosen exactly as before."""
+        if story is None or vision is None or not story.beats:
+            return None
+        hook = story.beat_for("hook") or story.beats[0]
+        if hook.moment_ref is None:
+            return None
+        vc = vision.for_clip(hook.clip_id)
+        moments = vc.interesting_moments if vc is not None else []
+        if not 0 <= hook.moment_ref < len(moments):
+            return None
+        m = moments[hook.moment_ref]
+        return hook.clip_id, float(m.at), str(m.what or "")
+
+    @staticmethod
+    def _anchored_opening(clip, want: float, at: float, taken
+                          ) -> tuple[float, float, float, list[str]] | None:
+        """A window of the requested length that opens just before `at`.
+
+        Seen on a real production: the opening window was chosen by motion
+        and by a shot check, landed two seconds BEFORE the projected figure
+        appeared, and the video opened on a cluttered shelf. Starting at the
+        moment the hook is about puts it on screen at once. None when the
+        window would overlap a stretch already used or rejected - the usual
+        search then runs."""
+        length, notes = ST.clamp_length(clip, want)
+        dur = float(clip.technical.duration or 0.0)
+        if dur <= 0 or length <= 0:
+            return None
+        start = min(max(0.0, at - HOOK_LEAD_S), max(0.0, dur - length))
+        end = min(dur, start + length)
+        if end - start < min(length, dur) - 1e-6 or ST._overlaps(start, end,
+                                                                taken):
+            return None
+        notes.append(f"{clip.clip_id}: opening starts at "
+                     f"{start:.1f}s, {at - start:.1f}s before the hook moment "
+                     f"Vision timed at {at:.1f}s")
+        return (round(start, 2), round(end, 2),
+                ST.window_score(clip, start, end), notes)
+
     def _segments_from_proposal(self, span: TraceSpan,
                                 clip_set: ClipAnalysisSet, proposal: dict,
-                                constraints: dict, screen=None
+                                constraints: dict, screen=None, hook=None
                                 ) -> tuple[list[Segment], list[str]]:
         """Turn validated intentions into exact frames, deterministically.
 
@@ -911,7 +965,37 @@ class EditingDirectorAgent(Agent):
                       requested_length=round(want, 2),
                       already_used=len(taken))
             picked = None
-            if screen is not None and not (i == 0 and min_open is not None):
+            # The opening goes to the hook moment when the first cut is on
+            # the hook's clip and no revision has rules for the opening -
+            # a revision that demands a livelier opening owns that choice.
+            if (i == 0 and hook is not None and hook[0] == clip.clip_id
+                    and not any(k.startswith("opening_")
+                                for k in constraints)):
+                anchored = self._anchored_opening(clip, want, hook[1], taken)
+                if anchored is not None:
+                    # Vision times a moment from a handful of sampled
+                    # frames, so its time is near the moment, not on it -
+                    # on a 28s clip it said 20.0s one run and 23.5s the
+                    # next for a figure that appears at ~22.5s. So the
+                    # shot check LOOKS inside a band around that time and
+                    # keeps the window that shows the subject; the
+                    # anchored window is what is used when it cannot look.
+                    if screen is not None:
+                        dur = float(clip.technical.duration or 0.0)
+                        lo = max(0.0, hook[1] - HOOK_BAND_BEFORE_S)
+                        hi = min(dur, max(hook[1] + HOOK_BAND_AFTER_S,
+                                          anchored[1]))
+                        outside = [(0.0, lo)] if lo > 0 else []
+                        outside += [(hi, dur)] if hi < dur else []
+                        picked = screen(clip, want, taken + outside,
+                                        str(s.get("reason", "")))
+                    if picked is None:
+                        picked = anchored
+                    span.tool("select.hook_opening", clip=clip.clip_id,
+                              at=hook[1], start=picked[0], end=picked[1],
+                              looked=screen is not None)
+            if (picked is None and screen is not None
+                    and not (i == 0 and min_open is not None)):
                 picked = screen(clip, want, taken,
                                 str(s.get("reason", "")))
             if picked is not None:
