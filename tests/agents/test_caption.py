@@ -956,3 +956,23 @@ def test_caption_helpers():
     assert cap.for_beat(2) is None
     assert cap.for_clip(CALM).beat_index == 3
     assert cap.for_clip("nope.mp4") is None
+
+
+def test_an_empty_reply_falls_back_to_the_beats_own_words(cap_ctx,
+                                                          tracer_span):
+    """Seen on a real production under Groq's rate limit: a stand-in model
+    answered `"captions": []` though the look marked beats for words, and
+    the video shipped with nothing on screen. An empty proposal is an
+    unusable reply - the verbatim fallback runs, and says why."""
+    ctx, clip_set = cap_ctx
+    ctx.llm = cap_llm({**GOOD, "captions": []})
+    art = full(ctx, tracer_span, clip_set)
+    assert art.payload.lines, "nothing on screen though beats wanted words"
+    assert art.degraded
+    assert "captioned none" in art.fallback_used
+    sources = {i: [t for _k, t in srcs] for i, srcs in
+               CaptionAgent()._basis(ctx, a_story(), a_voiceover(),
+                                     an_animation(), clip_set)
+               .sources.items()}
+    for ln in art.payload.lines:     # verbatim from that beat, never written
+        assert any(ln.text.lower() in s.lower() for s in sources[ln.beat_index])

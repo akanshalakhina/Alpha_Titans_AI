@@ -399,9 +399,33 @@ class CaptionAgent(Agent):
                 ctx, span, b, revision, started, inputs_hash,
                 why="the model reply was unusable", cost=cost)
 
+        answered_by = (reply.meta or {}).get("model")
+        if answered_by:
+            span.note(f"answered by {answered_by}")
+
         payload, notes = self._validate(raw, b, ldesc)
         for note in notes:
             span.note(note)
+
+        # A reply can be well formed and still caption nothing, though the
+        # look marked beats for words and those beats have words to show.
+        # Seen on a real production: under Groq's per-minute limit a
+        # stand-in model answered with an empty list, and the video went out
+        # with no words on screen at all. That is an unusable reply, not a
+        # choice - so it takes the same verbatim fallback as any other.
+        #
+        # Only an EMPTY proposal triggers this. Captions the model did
+        # propose and that were dropped (ungrounded, hostile, wrong beat)
+        # stay dropped: replacing them would reward a bad reply.
+        proposed = raw.get("captions")
+        if (not payload.lines and b.candidates
+                and (not isinstance(proposed, list) or not proposed)):
+            span.note(f"caption reply chose nothing for "
+                      f"{len(b.candidates)} beat(s) marked for words")
+            return self._deterministic(
+                ctx, span, b, revision, started, inputs_hash,
+                why=f"the model captioned none of the {len(b.candidates)} "
+                    f"beat(s) the look marked for words", cost=cost)
 
         ctx.emit("caption: %d line(s) on beat(s) %s | %d unsupported "
                  "request(s) | confidence %.2f"
