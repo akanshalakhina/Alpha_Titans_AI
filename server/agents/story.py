@@ -61,7 +61,7 @@ from .base import Agent, AgentContext
 from .tools.untrusted import screen_problem
 from .trace import TraceSpan
 
-PROMPT_VERSION = "story-prompt-v1"
+PROMPT_VERSION = "story-prompt-v2"
 MAX_BEATS = 10
 MAX_LIST = 8
 
@@ -90,6 +90,12 @@ RULES - these are checked after you reply, not taken on trust
 - Do NOT state statistics, view counts, dates or events. If the evidence
   above does not say it, you do not know it. A beat citing a url not listed
   above will have that citation stripped.
+- Each `narrative` says only what the footage notes above say is on screen
+  or happens. Do not add parts, materials or mechanisms they do not name -
+  "the gears", "LEGO lenses", "LEGO lights", "built entirely from LEGO" -
+  and do not say the camera does something ("zooms in", "focuses on") the
+  notes do not describe. A beat is what the viewer will SEE; if the notes
+  do not show it, it is not a beat.
 - A clip MAY appear in more than one beat if the narrative genuinely returns
   to it. Do not pad: fewer honest beats beat more invented ones.
 - Order the beats as they should run. Open with a `hook`; end with an
