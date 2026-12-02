@@ -71,7 +71,7 @@ from .artifacts import (Artifact, ContentStrategy, Cost, Decision, EditPlan,
 from .base import Agent, AgentContext
 from .trace import TraceSpan
 
-PROMPT_VERSION = "thumbnail-prompt-v1"
+PROMPT_VERSION = "thumbnail-prompt-v2"
 MAX_CANDIDATES = 24
 MAX_CHOICES = 3
 MAX_LIST = 8
@@ -122,6 +122,17 @@ Reply with ONLY a JSON object, no prose around it:
   "limitations": ["<what you could not judge from what you were given>"],
   "confidence": <0.0-1.0 - be low when you were given little to work with>
 }}"""
+
+
+# Added to the prompt when the frames themselves are attached.
+SEEING = """
+YOU CAN SEE THEM
+  {n} images are attached, in list order: image 1 is frame [0], image 2 is
+  frame [1], and so on. Choose by what each IMAGE shows. A frame's
+  description above is what that part of the edit was MEANT to show; where
+  the image disagrees, the image is right. A frame where the subject is
+  hidden, blurred, dark or missing is not a thumbnail, whatever its label.
+"""
 
 
 # ------------------------------------------------------------- sanitising
@@ -415,10 +426,32 @@ class ThumbnailAgent(Agent):
         """Returns ((chosen, rationale, raw), cost) or (None, cost)."""
         prompt = self._build_prompt(story, strategy, vision, plan,
                                     basis["candidates"])
+        # The model used to choose from DESCRIPTIONS only - and a segment's
+        # description is what the Editing Director meant it to show, not
+        # what it shows. On a real production it picked "the bright
+        # flickering figure" and got a cluttered shelf. Now it is shown the
+        # frames themselves; if they cannot be grabbed, or the image call
+        # fails, it falls back to choosing by description as before.
+        frames = self._previews(ctx, span, basis["candidates"],
+                                basis["render"])
+        seen = bool(frames)
+        if seen:
+            prompt += SEEING.format(n=len(frames))
         span.tool("llm.complete_json", purpose="thumbnail",
-                  candidates=len(basis["candidates"]),
+                  candidates=len(basis["candidates"]), images=len(frames),
                   prompt_chars=len(prompt))
-        raw, reply = ctx.llm.complete_json(prompt, max_tokens=900, effort="low")
+        raw, reply = ctx.llm.complete_json(prompt, max_tokens=900,
+                                           images=frames or None,
+                                           effort="low")
+        if seen and (not reply.ok or not isinstance(raw, dict)):
+            span.note(f"choosing by sight failed ({reply.error or 'no JSON'}); "
+                      f"choosing by description instead")
+            seen = False
+            prompt = self._build_prompt(story, strategy, vision, plan,
+                                        basis["candidates"])
+            raw, reply = ctx.llm.complete_json(prompt, max_tokens=900,
+                                               effort="low")
+        basis["seen"] = seen
         cost = Cost(tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
                     usd=reply.usd, wall_s=round(time.time() - started, 2))
         span.llm(reply.tokens_in, reply.tokens_out, reply.usd)
@@ -521,6 +554,40 @@ class ThumbnailAgent(Agent):
                 c.index, where, kind, f": {c.what}" if c.what else ""))
         return PROMPT.format(brief=brief, story=stext,
                              candidates="\n".join(rows))
+
+    # ------------------------------------------------------------ previews
+
+    def _previews(self, ctx: AgentContext, span: TraceSpan,
+                  candidates: list[ThumbnailCandidate],
+                  render: RenderResult) -> list[str]:
+        """Each candidate frame, small, as base64 JPEG - in list order, so
+        image k IS frame [k]. All or nothing: a partial set would shift the
+        numbering, so any failure returns [] and the text path is used."""
+        import base64
+        import tempfile
+
+        video = Path(render.video_path)
+        if not video.exists() or not candidates:
+            return []
+        out: list[str] = []
+        with tempfile.TemporaryDirectory(prefix="thumb_prev_") as tmp:
+            for c in candidates:
+                jpg = Path(tmp) / f"p{c.index:02d}.jpg"
+                cmd = [_ffmpeg(), "-nostdin", "-v", "error", "-y",
+                       "-ss", f"{c.frame_at:.2f}", "-i", str(video),
+                       "-frames:v", "1", "-vf", "scale=384:-2",
+                       "-q:v", "5", str(jpg)]
+                try:
+                    rc, _log = ctx.pool.run_process(
+                        cmd, timeout_s=GRAB_TIMEOUT_S, job_id=ctx.job.job_id,
+                        label="thumbnail:preview")
+                except Exception:                     # noqa: BLE001
+                    return []
+                if rc != 0 or not jpg.exists() or jpg.stat().st_size == 0:
+                    return []
+                out.append(base64.b64encode(jpg.read_bytes()).decode())
+        span.tool("thumbnail.previews", frames=len(out))
+        return out
 
     # ------------------------------------------------------------ realise
 

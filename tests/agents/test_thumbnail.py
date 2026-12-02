@@ -14,6 +14,7 @@ ffprobe measures it. The properties most of these defend:
   * packaging runs after the render/critic cycle and never re-enters it
 """
 
+import base64
 import json
 import shutil
 import typing
@@ -741,3 +742,45 @@ def test_packaging_keeps_master_stages_thumbnail_otherwise(tmp_path, video):
     img.unlink()
     assert _packaged_thumbnail(build, render,
                                _thumb_for(video, img)) is None
+
+
+def test_the_model_is_shown_every_candidate_frame(th_ctx, tracer_span, video):
+    """It used to choose from descriptions alone - and a segment's
+    description is what the edit MEANT to show. On a real production that
+    put a cluttered shelf on the thumbnail. Now each frame is attached, in
+    list order, and the prompt says the image outranks the label."""
+    calls = []
+
+    def transport(prompt, max_tokens, images=None):
+        calls.append((prompt, list(images or [])))
+        return LLMReply(text=json.dumps({"choices": [1]}), tokens_in=250,
+                        tokens_out=60)
+    th_ctx.llm = LLMClient(transport=transport)
+
+    art = run(th_ctx, tracer_span, video)
+
+    prompt, images = calls[0]
+    n = len(art.payload.candidates)
+    assert len(images) == n and n > 1
+    assert all(base64.b64decode(i)[:2] == b"\xff\xd8" for i in images)  # JPEG
+    assert "image 1 is frame [0]" in prompt
+    assert art.payload.chosen == 1 and art.payload.live
+
+
+def test_a_failed_look_falls_back_to_choosing_by_description(th_ctx,
+                                                             tracer_span,
+                                                             video):
+    calls = []
+
+    def transport(prompt, max_tokens, images=None):
+        calls.append(bool(images))
+        if images:
+            return LLMReply(text="", error="HTTP 503: vision busy")
+        return LLMReply(text=json.dumps({"choices": [0]}), tokens_in=250,
+                        tokens_out=60)
+    th_ctx.llm = LLMClient(transport=transport)
+
+    art = run(th_ctx, tracer_span, video)
+
+    assert calls == [True, False]
+    assert art.payload.live and not art.degraded
