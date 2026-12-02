@@ -226,7 +226,7 @@ async def upload_clips(job_id: str, files: list[UploadFile] = File(...)):
     saved, rejected = [], []
     for f in files:
         name = safe_name(f.filename or "clip.mp4")
-        if not name.lower().endswith(adapter.VIDEO_EXT):
+        if not name.lower().endswith(adapter.UPLOAD_EXT):
             rejected.append({"name": name, "why": "not a video container"})
             continue
         idx += 1
@@ -246,6 +246,15 @@ async def upload_clips(job_id: str, files: list[UploadFile] = File(...)):
         if not target.exists():
             idx -= 1
             continue
+        if target.suffix.lower() in adapter.REWRAP_EXT:
+            rewrapped = adapter.rewrap_to_mp4(target)
+            if rewrapped is None:
+                target.unlink(missing_ok=True)
+                idx -= 1
+                rejected.append({"name": name,
+                                 "why": "could not convert this WebM to MP4"})
+                continue
+            target = rewrapped
         info = adapter.media_summary(target)
         if not info.get("duration"):
             target.unlink(missing_ok=True)

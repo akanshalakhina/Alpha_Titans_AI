@@ -33,6 +33,36 @@ BGM_STDLIB = config.BGM_STDLIB
 # mirrored from build_video.py so the API accepts exactly what the pipeline
 # is willing to glob
 VIDEO_EXT = (".mov", ".mp4", ".m4v", ".avi", ".mkv")
+# accepted at upload but not by the pipeline: rewrapped to .mp4 on arrival
+# (rewrap_to_mp4), so the pipeline only ever sees what it globs. The UI has
+# offered .webm all along; the server used to reject it as "not a video".
+REWRAP_EXT = (".webm",)
+UPLOAD_EXT = VIDEO_EXT + REWRAP_EXT
+
+
+def rewrap_to_mp4(src: Path) -> Path | None:
+    """A .webm upload as an .mp4 next to it; the original is removed.
+
+    Stream copy first - VP9 and Opus both live in MP4, so the picture and
+    sound are untouched and it takes a second. Older WebM (VP8/Vorbis) does
+    not fit an MP4, so that is re-encoded to H.264/AAC instead. Returns None
+    if neither works, and leaves no half-written file behind.
+    """
+    dst = src.with_suffix(".mp4")
+    attempts = (
+        ["-c", "copy"],
+        ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"],
+    )
+    for codec in attempts:
+        r = subprocess.run([config.FFMPEG, "-v", "error", "-y", "-i", str(src),
+                            *codec, "-movflags", "+faststart", str(dst)],
+                           capture_output=True)
+        if r.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+            src.unlink(missing_ok=True)
+            return dst
+        dst.unlink(missing_ok=True)
+    return None
 
 UPLOADS = config.UPLOADS_DIR
 OUTPUTS = config.OUTPUTS_DIR

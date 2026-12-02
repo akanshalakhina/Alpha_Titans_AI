@@ -702,7 +702,14 @@ def produce(job_id: str, body: dict | None = None):
     """
     from . import runner                       # local: keeps import cost off
     src, _build = runner.job_paths(job_id)     # uploads/<id>, outputs/<id>
-    if not src.exists() or not any(src.iterdir()):
+    # Count VIDEO files the pipeline will glob, not anything in the folder:
+    # every job gets a `_voice` subfolder on creation, so "is it non-empty"
+    # was always true and a production with no clips could start.
+    from .tools.pipeline_bridge import build_video
+    clips = [p for p in src.iterdir() if p.is_file()
+             and p.suffix.lower() in build_video.VIDEO_EXT] \
+        if src.exists() else []
+    if not clips:
         raise HTTPException(
             409, f"no clips uploaded for {job_id}; upload them first via "
                  f"POST /api/jobs/{job_id}/clips")

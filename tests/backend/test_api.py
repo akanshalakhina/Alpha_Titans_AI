@@ -1,10 +1,12 @@
 """Unit / API tests for the Alpha Titans server (FastAPI TestClient)."""
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
 
 import adapter
+import config
 import jobs
 from conftest import FIX, upload
 
@@ -233,3 +235,45 @@ def test_music_library_roundtrip(client, tmp_path):
     assert "beat.wav" in [t["name"] for t in client.get("/api/music").json()["tracks"]]
     assert client.post("/api/music", files={"file": ("x.txt", b"hi", "text/plain")}).status_code == 400
     assert client.delete("/api/music/beat.wav").status_code == 200
+
+
+def _webm(tmp_path, vcodec, acodec, name):
+    """A real 2-second WebM, made here so the test needs no fixture file."""
+    out = tmp_path / name
+    subprocess.run([config.FFMPEG, "-v", "error", "-y",
+                    "-f", "lavfi", "-i", "testsrc=s=320x240:d=2:r=15",
+                    "-f", "lavfi", "-i", "sine=f=440:d=2",
+                    "-c:v", vcodec, "-b:v", "200k", "-c:a", acodec,
+                    "-shortest", str(out)], check=True, capture_output=True)
+    return out
+
+
+@pytest.mark.parametrize("vcodec,acodec", [("libvpx-vp9", "libopus"),
+                                           ("libvpx", "libvorbis")])
+def test_a_webm_upload_is_accepted_as_an_mp4(client, job, tmp_path,
+                                             vcodec, acodec):
+    """The UI offered .webm and the server rejected it as "not a video
+    container". VP9/Opus is rewrapped untouched; VP8/Vorbis, which an MP4
+    cannot hold, is re-encoded."""
+    src = _webm(tmp_path, vcodec, acodec, "lego.webm")
+    r = client.post(f"/api/jobs/{job}/clips",
+                    files=[("files", ("lego.webm", open(src, "rb"),
+                                      "video/webm"))])
+    assert r.json()["rejected"] == [], r.json()
+    saved = r.json()["saved"][0]
+    assert saved["name"] == "01_lego.mp4"
+    assert saved["duration"] and saved["width"] == 320
+    assert names(client, job) == ["01_lego.mp4"]
+    on_disk = [p.name for p in (Path(config.UPLOADS_DIR) / job).iterdir()
+               if p.is_file()]
+    assert on_disk == ["01_lego.mp4"], "the .webm original was left behind"
+
+
+def test_a_production_with_no_clips_is_refused(client, job):
+    """Every job gets a `_voice` folder, so "is the folder empty" was never
+    true and a production could start with nothing to edit."""
+    (Path(config.UPLOADS_DIR) / job / "_voice").mkdir(parents=True,
+                                                       exist_ok=True)
+    r = client.post(f"/api/v2/jobs/{job}/produce", json={})
+    assert r.status_code == 409, r.text
+    assert "no clips uploaded" in r.json()["detail"]
