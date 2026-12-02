@@ -646,9 +646,35 @@ def test_a_failed_model_with_a_judged_look_extracts_verbatim(cap_ctx,
 def test_extraction_stops_at_the_first_clause_and_a_word_boundary():
     src = "And there it goes: the output shaft, turning at last."
     assert _extract(src, "key_phrase", 60, []) == "And there it goes"
+    # Text with no complete phrase that fits gets no caption. These two used
+    # to come out as the first words that fit - a fragment, which is what
+    # put "A close-up shows a handmade" on a real video.
     assert _extract("one two three four five six seven", "short_label",
-                    60, []) == "one two three four five"
-    assert _extract("abcdefgh ijkl", "key_phrase", 10, []) == "abcdefgh"
+                    60, []) == ""
+    assert _extract("abcdefgh ijkl", "key_phrase", 10, []) == ""
+
+
+@pytest.mark.parametrize("src,intent,want", [
+    # the real production: five words cut the noun off
+    ("A close-up shows a handmade LEGO cinema projector.", "short_label",
+     "handmade LEGO cinema projector"),
+    # a whole clause is kept whole
+    ("A projected walking figure appears on the screen.", "key_phrase",
+     "A projected walking figure appears on the screen"),
+    # a start that stops before a new phrase, not inside one
+    ("Watch the drive gear bite into the idler and spin it up",
+     "short_label", "Watch the drive gear bite"),
+    # a whole comma piece
+    ("The gears spin and the film strip moves, creating the animation.",
+     "key_phrase", "The gears spin and the film strip moves"),
+])
+def test_extraction_keeps_a_complete_phrase(src, intent, want):
+    got = _extract(src, intent, 60, [])
+    assert got == want
+    assert got.lower() in src.lower(), "words copied in order, never written"
+    assert len(got.split()) <= WORD_CAP[intent]
+    last = got.split()[-1].lower()
+    assert last not in {"a", "an", "the", "of", "to", "with", "and"}
 
 
 def test_locate_matches_whole_words_in_order_and_returns_the_source():

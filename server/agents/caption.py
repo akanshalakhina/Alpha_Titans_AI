@@ -301,18 +301,58 @@ def _locate(phrase: str, source: str) -> str | None:
     return None
 
 
-def _extract(source: str, intent: str, max_chars: int, dropped) -> str:
-    """The opening clause of `source`, cut at a word boundary to fit.
+# Words a phrase may not END on, and words that START a new phrase. Used
+# only to find where a caption can stop without leaving something hanging.
+_FUNCTION = frozenset(
+    "a an the of to in on at by for with and or but as that which who while "
+    "from into onto its their his her this these those is are was were "
+    "it's".split())
+_BREAK_BEFORE = frozenset(
+    "that which who while as and but with to for in on at from into onto by "
+    "of".split())
 
-    A prefix of the validated text, never a paraphrase of it.
+
+def _bare(word: str) -> str:
+    return word.strip(".,;:!?\"'()[]—–-").lower()
+
+
+def _extract(source: str, intent: str, max_chars: int, dropped) -> str:
+    """A complete phrase from the opening clause of `source` that fits, or "".
+
+    Always words copied in order from the validated text, never a
+    paraphrase. It used to keep the first N words, which on a real
+    production put "A close-up shows a handmade" on screen - the noun cut
+    off. Now, in order of preference: the whole clause; a whole
+    comma-separated piece of it; a start that stops right before a word
+    that opens a new phrase ("that", "with", "and"...); the noun phrase it
+    ends on ("handmade LEGO cinema projector"). If none fits, nothing - no
+    caption is better than half of one.
     """
     clause = next((p for p in _CLAUSE.split(source) if p.strip()), "")
-    out: list[str] = []
-    for w in clause.split()[:WORD_CAP.get(intent, WORD_CAP["key_phrase"])]:
-        if len(_clean(" ".join(out + [w]), dropped)) > max_chars:
-            break
-        out.append(w)
-    return _clean(" ".join(out), dropped).rstrip(",;:-–— ")
+    cap = WORD_CAP.get(intent, WORD_CAP["key_phrase"])
+
+    def ok(words: list[str]) -> str:
+        text = _clean(" ".join(words), dropped).rstrip(",;:-–— ")
+        return text if words and len(words) <= cap \
+            and len(text) <= max_chars else ""
+
+    words = clause.split()
+    if got := ok(words):
+        return got
+    for piece in clause.split(","):
+        if got := ok(piece.split()):
+            return got
+    for k in range(min(cap, len(words) - 1), 1, -1):
+        if _bare(words[k]) in _BREAK_BEFORE \
+                and _bare(words[k - 1]) not in _FUNCTION:
+            if got := ok(words[:k]):
+                return got
+    for j in range(1, len(words)):
+        if _bare(words[j - 1]) in _FUNCTION \
+                and _bare(words[j]) not in _FUNCTION:
+            if got := ok(words[j:]):
+                return got
+    return ""
 
 
 # ---------------------------------------------------------------- basis
