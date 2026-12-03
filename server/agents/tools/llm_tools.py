@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -420,8 +421,28 @@ def _price(tok_in: int, tok_out: int) -> float:
     return round(tok_in / 1e6 * pin + tok_out / 1e6 * pout, 6)
 
 
+# What ends a vision call as "the provider is down right now", rather than
+# "this request was wrong": refused for load, rate limited, or timed out.
+_VISION_DOWN = re.compile(r"(503|429|502|504)|Service Unavailable|"
+                          r"high demand|timed out|TimeoutError", re.I)
+
+
+def _vision_cooldown() -> float:
+    try:
+        return max(0.0, float(_env("AT_VISION_COOLDOWN_S") or 300))
+    except ValueError:
+        return 300.0
+
+
 class LLMClient:
     """One text-completion call, JSON-shaped reply expected."""
+
+    # Vision circuit breaker - see `_vision_skip`. Class-level defaults, so
+    # a subclass that skips __init__ still has them; the first trip sets
+    # the instance's own value. One client serves a whole production, so
+    # the state is per run. The lock is shared and held for microseconds.
+    _vision_down: tuple[float, str] | None = None
+    _vision_lock = threading.Lock()
 
     def __init__(self, transport: Callable[[str, int], LLMReply] | None = None):
         self._transport = transport
@@ -473,6 +494,51 @@ class LLMClient:
                 return self._transport(prompt, max_tokens)
         if not api_key():
             return LLMReply(text="", error="no API key configured")
+        if images:
+            skip = self._vision_skip()
+            if skip:
+                return LLMReply(text="", error=skip)
+            reply = self._complete_live(prompt, max_tokens, images, retries,
+                                        effort, json_mode)
+            self._vision_observe(reply)
+            return reply
+        return self._complete_live(prompt, max_tokens, images, retries,
+                                   effort, json_mode)
+
+    # ------------------------------------------------ vision circuit breaker
+    #
+    # Seen on a real production: Gemini answered 503 "high demand" for the
+    # whole run. Every vision step - Vision, five shot checks, the
+    # Thumbnail, the Visual Reviewer - waited out its own retries before
+    # falling back, and the Editing Director alone spent over ten minutes
+    # learning the same thing five times. Once a vision call ends refused
+    # or timed out, later ones in this run go straight to their fallback
+    # for VISION_COOLDOWN_S, then one is allowed to try again. Text calls
+    # are never affected.
+
+    def _vision_skip(self) -> str | None:
+        with self._vision_lock:
+            if self._vision_down is None:
+                return None
+            since, why = self._vision_down
+            if time.monotonic() - since >= _vision_cooldown():
+                self._vision_down = None          # let one call try again
+                return None
+            return (f"vision skipped: the provider was unavailable earlier "
+                    f"in this run ({why}); retrying after "
+                    f"{_vision_cooldown():.0f}s")
+
+    def _vision_observe(self, reply: LLMReply) -> None:
+        if reply.error and _VISION_DOWN.search(reply.error):
+            with self._vision_lock:
+                self._vision_down = (time.monotonic(),
+                                     " ".join(reply.error.split())[:120])
+
+    def _complete_live(self, prompt: str, max_tokens: int,
+                       images: list[str] | None, retries: int | None,
+                       effort: str | None, json_mode: bool) -> LLMReply:
+        """The network call with its retries - `complete` without the
+        injected transport or the vision breaker."""
         # 429 and 503 are TRANSIENT and routine on a free tier, not answers.
         # Groq allows 8,000 tokens a minute; the agents fire back to back, so
         # ContentStrategy + Story + Voiceover + Animation alone spent 8,880 in
