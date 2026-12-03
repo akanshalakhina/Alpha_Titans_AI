@@ -1832,6 +1832,11 @@ class CriticResult(BaseModel):
     compared_to_previous: dict | None = None
     unreviewed_creative: bool = False
     summary: str = ""
+    # Why no vision model looked at this render, when one was meant to - a
+    # provider outage, an unreadable answer. None when it looked, or when the
+    # review was switched off on purpose. A verdict nobody looked at says so
+    # rather than passing as a clean score.
+    not_looked_at: str | None = None
 
     @property
     def blocking_failures(self) -> list[TechnicalCheck]:

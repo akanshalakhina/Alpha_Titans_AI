@@ -301,3 +301,40 @@ def test_hook_scoring_handles_a_wholly_static_video():
         "hook_seconds": 3.0, "rate": 10.0, "samples_in_hook": 30})
     assert score == 0.0
     assert "static" in evidence
+
+
+# ------------------------------------------- a verdict nobody looked at
+
+def test_a_verdict_nobody_looked_at_says_so(director_ctx, tracer_span,
+                                            strong_hook_video):
+    """Seen on a real production: Gemini answered 503 for the whole run,
+    the Visual Reviewer could not look, and the verdict read "PASS 100" as
+    cleanly as a run where every shot was seen."""
+    from agents.artifacts import VisualReview
+    ctx, _cs = director_ctx
+    unseen = VisualReview(attempt=1, reviewed=False,
+                          summary="not reviewed: HTTP Error 503: Service "
+                                  "Unavailable")
+    art, _ = _judge(ctx, tracer_span, strong_hook_video,
+                    ("02_lively.mp4", "01_calm.mp4"), visual=unseen)
+    r = art.payload
+    assert r.not_looked_at and "503" in r.not_looked_at
+    assert "NOT LOOKED AT" in r.summary
+    assert any(d.what == "Looked at" and d.chose == "no"
+               for d in art.decisions)
+
+
+@pytest.mark.parametrize("visual", ["off", None])
+def test_a_review_switched_off_or_absent_is_not_flagged(director_ctx,
+                                                        tracer_span,
+                                                        strong_hook_video,
+                                                        visual):
+    from agents.artifacts import VisualReview
+    ctx, _cs = director_ctx
+    v = VisualReview(attempt=1, reviewed=False,
+                     summary="not reviewed: switched off "
+                             "(AT_VISUAL_REVIEW=0)") if visual else None
+    art, _ = _judge(ctx, tracer_span, strong_hook_video,
+                    ("02_lively.mp4", "01_calm.mp4"), visual=v)
+    assert art.payload.not_looked_at is None
+    assert "NOT LOOKED AT" not in art.payload.summary

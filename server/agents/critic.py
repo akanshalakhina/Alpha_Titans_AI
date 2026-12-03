@@ -117,6 +117,20 @@ class CriticAgent(Agent):
                 "the score is %.1f against a %.0f threshold"
                 % (overall, pass_threshold))
 
+        # A score nobody looked at must say so. On a real production Gemini
+        # answered 503 for the whole run, the Visual Reviewer could not run,
+        # and the verdict read "PASS 100" from measurements alone - as clean
+        # as a run where every shot was seen. Switched off on purpose is a
+        # choice, not a gap, and is not flagged.
+        not_looked_at = None
+        if (visual is not None and not visual.reviewed
+                and "switched off" not in visual.summary):
+            not_looked_at = (visual.summary.removeprefix("not reviewed: ")
+                             or "the vision model gave no answer")
+            summary += ("; NOT LOOKED AT - the Visual Reviewer could not run "
+                        "(%s), so this score is from measurements only"
+                        % not_looked_at)
+
         compared = None
         if previous is not None:
             delta = round(overall - previous.overall_score, 1)
@@ -130,7 +144,8 @@ class CriticAgent(Agent):
             attempt=attempt, verdict=verdict, overall_score=overall,
             pass_threshold=pass_threshold, technical=technical,
             creative=creative, compared_to_previous=compared,
-            unreviewed_creative=True, summary=summary)
+            unreviewed_creative=True, summary=summary,
+            not_looked_at=not_looked_at)
 
         request = None
         if verdict == "REVISE":
@@ -166,6 +181,13 @@ class CriticAgent(Agent):
                        "unreviewed rather than scored"),
                 decided_by="policy", confidence=1.0),
         ]
+        if not_looked_at:
+            decisions.append(Decision(
+                what="Looked at", chose="no",
+                why=("the Visual Reviewer could not run (%s); the verdict "
+                     "rests on the technical checks and the measured hook "
+                     "only" % not_looked_at),
+                decided_by="fallback", confidence=1.0))
         if weak:
             decisions.append(Decision(
                 what="Weak shots",
