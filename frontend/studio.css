@@ -807,6 +807,12 @@ html, body { background: var(--bg); color: var(--ink); }
 .cx-pill:hover { border-color: var(--line-3); color: var(--ink); }
 .cx-pill.is-on { background: var(--violet-wash); border-color: var(--violet-line);
   color: var(--ink); }
+.cx-select { width: 100%; max-width: 560px; padding: 9px 12px;
+  border-radius: 10px; border: 1px solid var(--line); background: var(--s1);
+  color: var(--ink); font: inherit; font-size: 13px; cursor: pointer; }
+.cx-select:hover { border-color: var(--line-3); }
+.cx-select:focus-visible { outline: 2px solid var(--violet-line);
+  outline-offset: 2px; }
 .cx-pref-hint { margin: 10px 0 0; font-size: 12px; color: var(--ink-3);
   line-height: 1.55; }
 .cx-adv { margin-top: 30px; padding: 0; background: none; border: 0;

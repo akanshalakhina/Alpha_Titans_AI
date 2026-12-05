@@ -391,7 +391,7 @@ const C = {
   instruction: '', transcript: '', transcribing: false,
   prefs: { style: 'auto', pacing: 'auto', music: 'auto', captions: 'auto',
            voiceover: 'none', resolution: '1080p', quality: 'high',
-           target_seconds: null },
+           target_seconds: null, reference_job: '' },
   advanced: false, listening: false, busy: null, speechError: null,
   uploadError: null,
   rec: null,
@@ -582,6 +582,27 @@ function pickRow(name, options, current, onPick, labels) {
   return row;
 }
 
+// "Make it look like an earlier video": one of this app's own finished
+// productions, whose look the agents copy onto the new clips.
+function referencePicker(refs) {
+  const sel = el('select', 'cx-select');
+  sel.setAttribute('aria-label', 'Look like a past video');
+  const none = el('option', '', 'None - decide the look fresh');
+  none.value = '';
+  sel.append(none);
+  refs.forEach(r => {
+    const bits = [r.mood, r.total_s ? `${Math.round(r.total_s)}s` : '',
+                  r.pacing].filter(Boolean).join(' · ');
+    const opt = el('option', '',
+      esc(`${r.title || r.job_id}${bits ? ' - ' + bits : ''}`));
+    opt.value = r.job_id;
+    if (C.prefs.reference_job === r.job_id) opt.selected = true;
+    sel.append(opt);
+  });
+  sel.addEventListener('change', () => { C.prefs.reference_job = sel.value; });
+  return sel;
+}
+
 function viewCreate() {
   const f = document.createDocumentFragment();
   f.append(topBar('Create', 'Upload your clips and tell Alpha Titans what you want'));
@@ -747,6 +768,12 @@ function viewCreate() {
 
   grid.append(group('Length', pickRow('len', DURATIONS, C.prefs.target_seconds,
     v => C.prefs.target_seconds = v)));
+  if (o && o.references && o.references.length) {
+    grid.append(group('Look like a past video', referencePicker(o.references),
+      'Copies its music mood, pacing, length and transitions, and shows its ' +
+      'visual style to the agents. The story, narration, captions and title ' +
+      'are written new for these clips. Anything you pick here still wins.'));
+  }
   if (o) {
     grid.append(group('Style', pickRow('style', o.style, C.prefs.style,
       v => C.prefs.style = v, STYLE_LABEL)));
@@ -817,6 +844,7 @@ async function startProduction() {
   if (C.prefs.target_seconds) body.target_seconds = C.prefs.target_seconds;
   if (C.prefs.orientation) body.orientation = C.prefs.orientation;
   if (C.prefs.framing) body.framing = C.prefs.framing;
+  if (C.prefs.reference_job) body.reference_job = C.prefs.reference_job;
 
   C.busy = 'Starting production…'; render();
   try {

@@ -54,6 +54,7 @@ import time
 from .artifacts import (Artifact, ContentStrategy, Cost, Decision,
                         NarrationSegment, ResearchReport, Story, Voiceover)
 from .base import Agent, AgentContext
+from . import reference
 from .tools.untrusted import screen_problem
 from .trace import TraceSpan
 
@@ -180,11 +181,13 @@ class VoiceoverAgent(Agent):
         # ---- cache: keyed on all three upstreams -----------------------
         # No time bucket: a script goes stale when the story or the brief
         # changes, never on the clock.
+        ref = reference.for_job(ctx)
         inputs_hash = self.hash_inputs(
             domain, PROMPT_VERSION, ldesc.get("model"), ldesc.get("provider"),
             self._story_digest(story),
             self._strategy_digest(strategy),
             self._research_digest(research),
+            ref.guidance() if ref else None,
         )
         cached = ctx.store.get_by_inputs(ctx.job.job_id, "Voiceover",
                                          inputs_hash, Voiceover)
@@ -209,7 +212,8 @@ class VoiceoverAgent(Agent):
                 started, inputs_hash, st_ok, cs_ok, r_ok,
                 why=(ldesc.get("why_disabled") or "no model configured"))
 
-        prompt = self._build_prompt(story, strategy, research)
+        prompt = self._build_prompt(story, strategy, research,
+                                    ref.guidance() if ref else "")
         span.tool("llm.complete_json", purpose="voiceover",
                   beats=len(story.beats), strategy=cs_ok, research=r_ok,
                   prompt_chars=len(prompt))
@@ -247,11 +251,13 @@ class VoiceoverAgent(Agent):
 
     def _build_prompt(self, story: Story,
                       strategy: ContentStrategy | None,
-                      research: ResearchReport | None) -> str:
+                      research: ResearchReport | None,
+                      reference_look: str = "") -> str:
         return PROMPT.format(
             story=self._story_section(story),
             strategy=self._strategy_section(strategy),
-            research=self._research_section(research),
+            research=self._research_section(research)
+            + (("\n" + reference_look) if reference_look else ""),
             max_words=MAX_WORDS_PER_SEGMENT)
 
     @staticmethod

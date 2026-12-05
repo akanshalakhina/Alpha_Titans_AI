@@ -60,6 +60,7 @@ import time
 from .artifacts import (Animation, Artifact, ContentStrategy, Cost, Decision,
                         Story, Transition, TransitionChoice)
 from .base import Agent, AgentContext
+from . import reference
 from .trace import TraceSpan
 
 PROMPT_VERSION = "transition-prompt-v1"
@@ -206,12 +207,15 @@ class TransitionAgent(Agent):
         kinds = _engine_transitions()
         junctions = self._junctions(story)
 
+        ref = reference.for_job(ctx)
+        ref_kinds = [k for k in (ref.xfades if ref else []) if k in kinds]
+
         inputs_hash = self.hash_inputs(
             domain, PROMPT_VERSION, ldesc.get("model"), ldesc.get("provider"),
             self._story_digest(story),
             self._animation_digest(animation),
             self._strategy_digest(strategy),
-            kinds,
+            kinds, (ref.job_id, ref_kinds) if ref_kinds else None,
         )
         cached = ctx.store.get_by_inputs(ctx.job.job_id, "Transition",
                                          inputs_hash, Transition)
@@ -229,6 +233,13 @@ class TransitionAgent(Agent):
                 started, inputs_hash, st_ok, an_ok, cs_ok, kinds, junctions,
                 why=("there are fewer than two beats, so there is no junction "
                      "to transition across"))
+
+        # ---- matching an earlier production ---------------------------
+        if ref_kinds:
+            return self._from_reference(ctx, span, ref, ref_kinds, domain,
+                                        revision, started, inputs_hash,
+                                        st_ok, an_ok, cs_ok, kinds,
+                                        junctions)
 
         if not ctx.llm.available():
             return self._deterministic(
@@ -473,6 +484,47 @@ class TransitionAgent(Agent):
         return out, notes
 
     # ------------------------------------------------------ deterministic
+
+    def _from_reference(self, ctx: AgentContext, span: TraceSpan, ref,
+                        ref_kinds: list[str], domain: str, revision: int,
+                        started: float, inputs_hash: str, st_ok: bool,
+                        an_ok: bool, cs_ok: bool, kinds: list[str],
+                        junctions: list[tuple[int, int]]
+                        ) -> Artifact[Transition]:
+        """The reference's own rendered transitions, in its order, cycled
+        over this video's junctions - the look copied exactly, not asked
+        for again."""
+        span.tool("reference.transitions", job=ref.job_id,
+                  sequence=ref_kinds)
+        choices = [TransitionChoice(
+            index=i + 1, from_beat=a, to_beat=b,
+            kind=ref_kinds[i % len(ref_kinds)],
+            intent=f"as in production {ref.job_id}", supported=True)
+            for i, (a, b) in enumerate(junctions)]
+        payload = Transition(
+            domain=domain, transition_type="reference",
+            style=f"the transitions of production {ref.job_id}",
+            choices=choices, engine_transitions=kinds,
+            unsupported_requests=[], story_available=st_ok,
+            animation_available=an_ok, strategy_available=cs_ok,
+            risks=[], limitations=[
+                f"copied from production {ref.job_id}, which the operator "
+                f"chose to match; not chosen for this footage"],
+            insufficient_signal=False, confidence=1.0, live=False,
+            model=None)
+        ctx.emit("transition: %s (copied from %s)"
+                 % (" -> ".join(payload.xfade_sequence), ref.job_id))
+        return self.wrap(
+            ctx, payload, revision=revision, inputs_hash=inputs_hash,
+            span=span,
+            decisions=[Decision(
+                what="Transitions", chose=" -> ".join(payload.xfade_sequence),
+                why=f"the operator asked for the look of production "
+                    f"{ref.job_id}; its rendered sequence was "
+                    f"{' -> '.join(ref_kinds)}",
+                decided_by="policy", confidence=1.0)],
+            confidence=1.0, degraded=False, fallback_used=None,
+            cost=Cost(wall_s=round(time.time() - started, 2)))
 
     def _deterministic(self, ctx: AgentContext, span: TraceSpan,
                        story: Story | None, animation: Animation | None,

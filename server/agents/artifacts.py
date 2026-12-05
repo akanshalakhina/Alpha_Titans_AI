@@ -209,6 +209,11 @@ class JobSettings(BaseModel):
     # only honest options are "no narration" and "write the narration text".
     voiceover: Literal["none", "text"] = "none"
 
+    # An earlier production to match in LOOK - music mood, pacing, length,
+    # transitions, visual style, narration voice - with new content written
+    # for the new clips. See agents/reference.py. "" = none.
+    reference_job: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,64}$")
+
     # How a clip whose own orientation differs from the output canvas is
     # placed on it. The renderer has exactly two treatments:
     #
@@ -1250,7 +1255,8 @@ class Animation(BaseModel):
 # the two cannot drift.
 TransitionKind = Literal["fade", "fadewhite", "smoothleft", "smoothup",
                          "wipeleft", "wipeup"]
-TransitionType = Literal["reasoned", "degraded", "minimal"]
+# "reference": copied from an earlier production the operator chose to match
+TransitionType = Literal["reasoned", "degraded", "minimal", "reference"]
 
 
 class TransitionChoice(BaseModel):

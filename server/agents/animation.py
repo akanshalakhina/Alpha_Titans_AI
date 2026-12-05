@@ -60,6 +60,7 @@ from .artifacts import (Animation, AnimationDirection, Artifact,
                         ClipAnalysisSet, ContentStrategy, Cost, Decision,
                         OverlayAnchor, OverlayHold, OverlayPlacement,
                         Story, VisionAnalysis)
+from . import reference
 from .base import Agent, AgentContext
 from .tools import asset_library as _AL
 from .trace import TraceSpan
@@ -235,13 +236,14 @@ class AnimationAgent(Agent):
 
         caps = _capabilities()
 
+        ref = reference.for_job(ctx)
         inputs_hash = self.hash_inputs(
             domain, PROMPT_VERSION, ldesc.get("model"), ldesc.get("provider"),
             self._story_digest(story),
             self._strategy_digest(strategy),
             self._vision_digest(vision),
             self._canvas_digest(clip_set),
-            caps,
+            caps, ref.guidance() if ref else None,
         )
         cached = ctx.store.get_by_inputs(ctx.job.job_id, "Animation",
                                          inputs_hash, Animation)
@@ -272,7 +274,8 @@ class AnimationAgent(Agent):
         prompt = self._build_prompt(
             story, strategy, vision, caps,
             assets=_AL.describe(ctx.job.build_dir),
-            overlay_shape=_OVERLAY_SHAPE if assets else "")
+            overlay_shape=_OVERLAY_SHAPE if assets else "",
+            reference_look=ref.guidance() if ref else "")
         span.tool("llm.complete_json", purpose="animation",
                   beats=len(story.beats) if st_ok else 0,
                   capabilities=len(caps), prompt_chars=len(prompt))
@@ -313,13 +316,15 @@ class AnimationAgent(Agent):
                       strategy: ContentStrategy | None,
                       vision: VisionAnalysis | None,
                       caps: list[str],
-                      assets: str = "", overlay_shape: str = "") -> str:
+                      assets: str = "", overlay_shape: str = "",
+                      reference_look: str = "") -> str:
         return PROMPT.format(
             assets=assets or _AL.describe(None),
             overlay_shape=overlay_shape,
             story=self._story_section(story),
             strategy=self._strategy_section(strategy),
-            vision=self._vision_section(vision),
+            vision=self._vision_section(vision)
+            + (("\n" + reference_look) if reference_look else ""),
             capabilities="\n".join("    - " + c for c in caps) or
                          "    (the renderer reported no treatments)",
             emphases=", ".join(EMPHASES),

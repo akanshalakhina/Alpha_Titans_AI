@@ -197,6 +197,7 @@ class EditingDirectorAgent(Agent):
             # the join sequence feeds AT_XFADES, so a changed set of
             # transitions genuinely changes the rendered output
             tuple(transition.xfade_sequence) if transition else None,
+            tuple(self._xfades(ctx, transition)),
             # the words burnt onto each segment are part of its pixels, so
             # changed captions are a genuinely different rendered output
             tuple((ln.beat_index, ln.clip_id, ln.text)
@@ -290,9 +291,19 @@ class EditingDirectorAgent(Agent):
         # long the finished cut runs is the operator's setting, and
         # making it so is arithmetic over measured windows - the same
         # division of labour as every timestamp in this file.
+        # Matching an earlier production: its cut length is part of its
+        # look, so no cut runs much longer than its cuts did. Seen on a real
+        # run: copying a video of five ~4s cuts, the model grouped three
+        # beats per cut and delivered a 5s and a 12s cut - one transition,
+        # nothing like the video it was asked to look like.
+        cap = self._cut_cap(ctx)
+        if cap is not None:
+            segments, cap_notes = self._enforce_cut_cap(span, clip_set,
+                                                        segments, cap)
+            notes = list(notes) + cap_notes
         segments, length_notes = ST.top_up_to_target(
             clip_set, segments, clip_set.target_seconds,
-            avoid=rejected_windows(constraints))
+            avoid=rejected_windows(constraints), max_shot=cap)
         notes = list(notes) + length_notes
         for line in length_notes:
             ctx.emit(f"plan: {line}")
@@ -347,8 +358,7 @@ class EditingDirectorAgent(Agent):
                 # carried so it reaches compile_render_spec -> AT_XFADES.
                 # Every name is already a closed literal on the Transition
                 # artifact, and EditPlan re-filters on the way in.
-                xfade_list=(list(transition.xfade_sequence)
-                            if transition else []),
+                xfade_list=self._xfades(ctx, transition),
             )
         except Exception as exc:
             # The plan itself failed schema validation. Last resort: the
@@ -369,8 +379,7 @@ class EditingDirectorAgent(Agent):
                 canvas=clip_set.canvas,
                 strategy="deterministic motion-weighted plan",
                 opening_rationale="liveliest clip opens (pipeline default)",
-                xfade_list=(list(transition.xfade_sequence)
-                            if transition else []),
+                xfade_list=self._xfades(ctx, transition),
             )
             degraded = True
             fallback = "deterministic_planner (assembled plan failed validation)"
@@ -881,6 +890,54 @@ class EditingDirectorAgent(Agent):
                              tuple(clip_set.canvas),
                              ctx.job.settings.framing, about)
         return screen
+
+    @staticmethod
+    def _cut_cap(ctx) -> float | None:
+        """The longest cut allowed when matching an earlier production:
+        half again its average cut, never under the pipeline's minimum."""
+        from . import reference
+        from .tools.pipeline_bridge import build_video
+        ref = reference.for_job(ctx)
+        if ref is None or not ref.mean_cut_s:
+            return None
+        return round(max(build_video.MIN_SEG, ref.mean_cut_s * 1.5), 1)
+
+    @staticmethod
+    def _enforce_cut_cap(span, clip_set, segments, cap: float):
+        """Trim each over-long cut to its own best stretch of `cap` seconds.
+        The time freed is filled by the length top-up with more cuts."""
+        out, notes = [], []
+        for seg in segments:
+            clip = clip_set.by_id(seg.clip_id)
+            if seg.duration <= cap + 1e-6 or clip is None:
+                out.append(seg)
+                continue
+            best = ST._restricted_best(clip, cap, seg.start, seg.end)
+            if best is None:
+                out.append(seg)
+                continue
+            a, b, sc = best
+            out.append(seg.model_copy(update={
+                "start": a, "end": b, "duration": round(b - a, 2),
+                "score": sc}))
+            notes.append(f"{seg.clip_id}: a {seg.duration:.1f}s cut trimmed "
+                         f"to {cap:.1f}s ({a:.1f}-{b:.1f}s) to match the "
+                         f"reference's cut length")
+        if notes:
+            span.tool("reference.cut_cap", cap=cap, trimmed=len(notes))
+        return out, notes
+
+    @staticmethod
+    def _xfades(ctx, transition) -> list[str]:
+        """The transitions to render: the Transition agent's, or - when it
+        had no junctions to work with, as when no story could be written -
+        those of the earlier production the operator asked to match."""
+        seq = list(transition.xfade_sequence) if transition else []
+        if seq:
+            return seq
+        from . import reference
+        ref = reference.for_job(ctx)
+        return list(ref.xfades) if ref else []
 
     @staticmethod
     def _hook_moment(story, vision) -> tuple[str, float, str] | None:

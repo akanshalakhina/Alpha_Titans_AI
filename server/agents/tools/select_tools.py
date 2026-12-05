@@ -361,7 +361,8 @@ TOP_UP_MIN = 2.0
 
 def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
                      target_seconds: float | None,
-                     avoid: list[tuple[str, float, float]] | None = None
+                     avoid: list[tuple[str, float, float]] | None = None,
+                     max_shot: float | None = None
                      ) -> tuple[list[Segment], list[str]]:
     """Add more moments until the cut is as long as the person asked for.
 
@@ -422,7 +423,8 @@ def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
         for clip in order:
             if short < TOP_UP_MIN:
                 break
-            length = round(min(TOP_UP_SHOT, short), 2)
+            length = round(min(max_shot or TOP_UP_SHOT, TOP_UP_SHOT,
+                               short), 2)
             spot = best_window_avoiding(clip, length,
                                         taken.get(clip.clip_id, []))
             if spot is None:

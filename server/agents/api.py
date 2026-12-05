@@ -726,6 +726,21 @@ def produce(job_id: str, body: dict | None = None):
             where = ".".join(str(x) for x in first.get("loc", ())) or "body"
             raise HTTPException(422, f"{where}: {first.get('msg', 'invalid')}")
 
+        # "Make it look like an earlier video": that production's look is
+        # read back from the store and filled into every setting left on
+        # "auto" - see agents/reference.py.
+        if settings.reference_job:
+            from . import reference
+            if settings.reference_job == job_id:
+                raise HTTPException(422, "reference_job: a video cannot be "
+                                         "made to look like itself")
+            look = reference.look_for(shared_store(), settings.reference_job)
+            if look is None:
+                raise HTTPException(
+                    422, f"reference_job: {settings.reference_job} is not a "
+                         f"finished production to copy the look of")
+            settings = reference.apply(settings, look)
+
         job = runner.make_job(src=src, job_id=job_id, settings=settings)
         # persist what was asked for. The CLI already does this; the route
         # did not, so `/status` had no settings to report and a refine
@@ -815,6 +830,16 @@ def delete_agent_job(job_id: str):
             "folders": len(removed)}
 
 
+def _references() -> list[dict]:
+    """Never fails the options call: a broken store means no picker, not a
+    broken Create screen."""
+    try:
+        from . import reference
+        return reference.listing(shared_store())
+    except Exception:                                   # noqa: BLE001
+        return []
+
+
 @router.get("/produce/options")
 def produce_options():
     """What the engine can actually honour, so the UI cannot offer more.
@@ -833,6 +858,8 @@ def produce_options():
         "voiceover": opts("voiceover"), "framing": opts("framing"),
         "resolution": opts("resolution"),
         "quality": opts("quality"), "orientation": opts("orientation"),
+        # finished productions whose look a new video can copy
+        "references": _references(),
         "notes": {
             "voiceover": "text only - nothing in this project synthesises a "
                          "voice, so 'text' writes narration rather than "
