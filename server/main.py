@@ -18,7 +18,7 @@ import os
 import re
 import time
 import shutil
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
@@ -593,7 +593,11 @@ def download(job_id: str):
         # same answer here: not usable, look in the build directory.
         there = False
     if not there:
-        here = adapter.build_dir(job_id) / safe_name(path.name)
+        # PureWindowsPath splits on backslashes and slashes: a record written on
+        # Windows (C:\...\x.mp4) still yields "x.mp4" on a Linux VM, where
+        # Path(...).name would return the whole string.
+        name = PureWindowsPath(str(job.output["path"])).name
+        here = adapter.build_dir(job_id) / safe_name(name)
         if not here.is_file():
             raise HTTPException(404, "output file is missing from disk")
         path = here
