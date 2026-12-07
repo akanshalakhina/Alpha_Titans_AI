@@ -1,0 +1,298 @@
+"""One pass of the bucket flow: new footage in GCS becomes a finished video.
+
+    python -m cloud.bucket_cycle            # build what is waiting, then exit
+    python -m cloud.bucket_cycle --pending  # only say what is waiting
+    python -m cloud.bucket_cycle --dry-run  # say what a pass would do
+
+THE FLOW (as the project owner set it out)
+------------------------------------------
+Footage is not uploaded through the app. It lands in the projects bucket,
+filed by shooting day:
+
+    gs://mysamriddhi-projects/P63_Alpha_Titans/clean/2026/07/16/IMG_0056.MOV
+
+A cron job on the VM runs this module (through Claude Code, see
+`deploy/vm/claude_cycle.sh`). Each pass takes the OLDEST shooting day that
+has no finished video yet, copies its clips to the VM, runs the existing
+agent pipeline on them (`python -m agents.runner run`), and writes the
+result next to the footage:
+
+    .../P63_Alpha_Titans/finished/2026/07/16/p63-20260716.mp4
+                                             p63-20260716_thumb.jpg
+                                             DONE.json   <- written LAST
+
+WHAT "DONE" MEANS
+-----------------
+`DONE.json` in the day's finished folder is the only record that a day is
+finished, and it is written after the video, so a pass that died half-way
+through an upload leaves the day pending and the next pass does it again.
+The record lives in the bucket rather than on the VM's disk, so a rebuilt
+VM, or a second one, does not make the same video twice. A day that fails
+`MAX_ATTEMPTS` times gets `FAILED.json` instead and is left for a person:
+retrying a broken day forever would also block every day after it.
+
+ONE PASS AT A TIME
+------------------
+A video takes minutes to build and cron does not wait. A lock file stops a
+second pass starting while one is running; a lock older than `STALE_S`
+belonging to a process that is gone is cleared.
+
+Storage goes through `gcloud storage`, as the VM guide says (`gsutil` and
+`rsync` misbehave on these paths). On the VM, access is the VM's own
+service account: there is no key to manage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+BUCKET = os.environ.get("AT_BUCKET_ROOT",
+                        "gs://mysamriddhi-projects/P63_Alpha_Titans")
+WORK_ROOT = Path(os.environ.get("AT_WORK_ROOT", "/opt/alpha_titans"))
+MAX_ATTEMPTS = 2
+STALE_S = 6 * 3600
+RUN_TIMEOUT_S = int(os.environ.get("AT_CYCLE_TIMEOUT_S", 3 * 3600))
+VIDEO_EXT = {".mov", ".mp4", ".m4v", ".mkv", ".webm", ".avi"}
+
+# clean/YYYY/MM/DD/<file> - the guide's layout, and nothing else
+_CLEAN = re.compile(r"/clean/(\d{4})/(\d{2})/(\d{2})/([^/]+)$")
+_FINISHED = re.compile(r"/finished/(\d{4})/(\d{2})/(\d{2})/(DONE|FAILED)\.json$")
+
+
+# ------------------------------------------------------------- gcloud
+
+def _gcloud() -> str:
+    exe = (os.environ.get("AT_GCLOUD") or shutil.which("gcloud")
+           or shutil.which("gcloud.cmd"))
+    if not exe:
+        raise SystemExit("gcloud not found on PATH (set AT_GCLOUD)")
+    return exe
+
+
+def _gs(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    p = subprocess.run([_gcloud(), "storage", *args], capture_output=True,
+                       text=True, timeout=1800)
+    if check and p.returncode != 0:
+        raise RuntimeError(f"gcloud storage {' '.join(args[:2])}: "
+                           f"{(p.stderr or p.stdout).strip()[-400:]}")
+    return p
+
+
+def _ls(pattern: str) -> list[str]:
+    p = _gs("ls", pattern, check=False)
+    if p.returncode != 0:
+        # an empty match is an error to gcloud, and not one to us
+        if "matched no objects" in (p.stderr or "").lower() or \
+                "one or more urls matched no objects" in (p.stderr or "").lower():
+            return []
+        raise RuntimeError(f"gcloud storage ls {pattern}: "
+                           f"{(p.stderr or p.stdout).strip()[-400:]}")
+    return [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
+
+
+# ------------------------------------------------------------- state
+
+def days_waiting(clean: list[str], finished: list[str]) -> list[str]:
+    """Shooting days (YYYYMMDD, oldest first) with clips and no record.
+
+    Pure: given the two bucket listings, so it is tested without a bucket.
+    """
+    days: dict[str, int] = {}
+    for url in clean:
+        m = _CLEAN.search(url)
+        if m and Path(m.group(4)).suffix.lower() in VIDEO_EXT:
+            d = m.group(1) + m.group(2) + m.group(3)
+            days[d] = days.get(d, 0) + 1
+    closed = {m.group(1) + m.group(2) + m.group(3)
+              for m in map(_FINISHED.search, finished) if m}
+    return sorted(d for d in days if d not in closed)
+
+
+def day_path(day: str) -> str:
+    return f"{day[:4]}/{day[4:6]}/{day[6:]}"
+
+
+def job_id_for(day: str) -> str:
+    return f"p63-{day}"
+
+
+class Lock:
+    """A pid file. Not fcntl: this also has to run on Windows for tests."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.exists():
+            try:
+                pid = int(self.path.read_text().split()[0])
+            except (ValueError, IndexError, OSError):
+                pid = -1
+            old = time.time() - self.path.stat().st_mtime
+            if _alive(pid) and old < STALE_S:
+                raise SystemExit(f"another pass is running (pid {pid})")
+            self.path.unlink(missing_ok=True)
+        fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, f"{os.getpid()} {datetime.now(timezone.utc).isoformat()}"
+                     .encode())
+        os.close(fd)
+        return self
+
+    def __exit__(self, *exc):
+        self.path.unlink(missing_ok=True)
+        return False
+
+
+def _alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except (OSError, SystemError):
+        return False
+    return True
+
+
+def _attempts_file() -> Path:
+    return WORK_ROOT / "logs" / "bucket_cycle_attempts.json"
+
+
+def _attempts() -> dict:
+    try:
+        return json.loads(_attempts_file().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_attempts(a: dict) -> None:
+    _attempts_file().parent.mkdir(parents=True, exist_ok=True)
+    _attempts_file().write_text(json.dumps(a, indent=2))
+
+
+# ------------------------------------------------------------- one day
+
+def build_day(day: str, log=print) -> dict:
+    """Copy, build, deliver one shooting day. Returns the record written."""
+    job = job_id_for(day)
+    src = WORK_ROOT / "clean" / day
+    src.mkdir(parents=True, exist_ok=True)
+    log(f"[{job}] copying {BUCKET}/clean/{day_path(day)}/ -> {src}")
+    _gs("cp", f"{BUCKET}/clean/{day_path(day)}/*", str(src) + "/")
+
+    run_log = WORK_ROOT / "logs" / f"{job}.log"
+    run_log.parent.mkdir(parents=True, exist_ok=True)
+    log(f"[{job}] building (log: {run_log})")
+    began = time.monotonic()
+    server = Path(__file__).resolve().parents[1]
+    with run_log.open("a", encoding="utf-8") as fh:
+        rc = subprocess.run(
+            [sys.executable, "-m", "agents.runner", "run", "--src", str(src),
+             "--job-id", job], cwd=server, stdout=fh,
+            stderr=subprocess.STDOUT, timeout=RUN_TIMEOUT_S).returncode
+
+    from agents.runner import job_paths
+    from .run_one import _deliverables
+    _src, build = job_paths(job)
+    out = _deliverables(job, build)
+    record = {"job_id": job, "day": day, "exit_code": rc,
+              "verdict": out.get("verdict"), "score": out.get("score"),
+              "attempts": out.get("attempts"),
+              "minutes": round((time.monotonic() - began) / 60, 1),
+              "finished_at": datetime.now(timezone.utc).isoformat(),
+              "files": []}
+    if not out.get("video_path"):
+        raise RuntimeError(f"[{job}] no video was produced (exit {rc}); "
+                           f"see {run_log}")
+
+    dest = f"{BUCKET}/finished/{day_path(day)}/"
+    names = [(out["video_path"], f"{job}.mp4")]
+    if out.get("thumbnail_path"):
+        names.append((out["thumbnail_path"], f"{job}_thumb.jpg"))
+    sheet = build / "youtube.txt"
+    if sheet.exists():
+        names.append((str(sheet), f"{job}_youtube.txt"))
+    work = WORK_ROOT / "work" / job          # where the guide says Sachi looks
+    work.mkdir(parents=True, exist_ok=True)
+    for path, name in names:
+        shutil.copy2(path, work / name)
+        _gs("cp", path, dest + name)
+        record["files"].append(name)
+    _put_json(record, dest + "DONE.json")            # LAST: the day is closed
+    log(f"[{job}] done: {record['verdict']} {record['score']} -> {dest}")
+    return record
+
+
+def _put_json(obj: dict, url: str) -> None:
+    tmp = WORK_ROOT / "logs" / f".{Path(url).name}.{os.getpid()}"
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_text(json.dumps(obj, indent=2))
+    try:
+        _gs("cp", str(tmp), url)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+# ------------------------------------------------------------- cli
+
+def waiting() -> list[str]:
+    return days_waiting(_ls(f"{BUCKET}/clean/**"),
+                        _ls(f"{BUCKET}/finished/**"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="cloud.bucket_cycle",
+                                 description=__doc__.split("\n")[0])
+    ap.add_argument("--pending", action="store_true",
+                    help="print the days waiting and exit (0 = none)")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--limit", type=int, default=1,
+                    help="days to build in this pass (default 1)")
+    args = ap.parse_args(argv)
+
+    todo = waiting()
+    if args.pending:
+        print(json.dumps({"waiting": todo}))
+        return 0 if not todo else 10       # 10: work is waiting
+    if not todo:
+        print("nothing waiting")
+        return 0
+    if args.dry_run:
+        print(f"would build {todo[:args.limit]} of {len(todo)} waiting")
+        return 0
+
+    failed = 0
+    with Lock(WORK_ROOT / "logs" / "bucket_cycle.lock"):
+        tries = _attempts()
+        for day in todo[:args.limit]:
+            try:
+                build_day(day)
+                tries.pop(day, None)
+            except Exception as exc:                    # noqa: BLE001
+                failed += 1
+                tries[day] = tries.get(day, 0) + 1
+                print(f"[{job_id_for(day)}] attempt {tries[day]} failed: "
+                      f"{exc}", file=sys.stderr)
+                if tries[day] >= MAX_ATTEMPTS:
+                    _put_json({"job_id": job_id_for(day), "day": day,
+                               "error": str(exc)[-2000:],
+                               "attempts": tries[day],
+                               "at": datetime.now(timezone.utc).isoformat()},
+                              f"{BUCKET}/finished/{day_path(day)}/FAILED.json")
+                    print(f"[{job_id_for(day)}] left for a person "
+                          f"(FAILED.json)", file=sys.stderr)
+            _save_attempts(tries)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -23,6 +23,22 @@ CONFIGURATION
     AT_LLM_BASE_URL    endpoint override
     AT_LLM_TIMEOUT     seconds (default 60)
 
+CLAUDE AS THE FALLBACK
+----------------------
+    AT_FALLBACK_API_KEY   (or ANTHROPIC_API_KEY) turns it on
+    AT_FALLBACK_MODEL     default claude-opus-5-5
+    AT_FALLBACK_EFFORT    default low - this is a stand-in, not a rethink
+    AT_FALLBACK=0         switches it off with the key still set
+
+When the configured provider (Groq, Gemini) ends a call with an ERROR -
+refused, rate limited past the retry budget, down, or a vision call
+skipped because vision went down earlier in the run - the same prompt,
+images included, is asked of Claude once before the agent falls back to
+its deterministic path. A reply that arrived but was malformed is not an
+error here: `complete_json` already asks again, and moving providers for
+a formatting slip would hide a prompt problem. The reply carries
+`meta["fallback_from"]` so the trace shows who answered and why.
+
 No key configured is a SUPPORTED state, not an error: the EditingDirector runs
 its deterministic fallback and says so in the artifact and the trace.
 """
@@ -55,6 +71,18 @@ PRICE_PER_MTOK = {
     "anthropic": (3.00, 15.00),
     "openai": (2.50, 10.00),
 }
+# Per model, where it differs from the provider's figure above.
+PRICE_PER_MTOK_MODEL = {
+    "claude-opus-5-5": (4.00, 20.00),
+    "claude-sonnet-5-5": (2.00, 10.00),
+    "claude-haiku-5-5": (0.10, 0.50),
+}
+
+FALLBACK_MODEL = "claude-opus-5-5"
+# Claude's thinking is always on and spends the same output budget as the
+# answer, so a cap sized for a model that does not think (Title asks for
+# 700) would cut the reply off. The fallback never asks for less.
+FALLBACK_MIN_TOKENS = 4000
 
 
 @dataclass
@@ -409,6 +437,24 @@ def vision_profile() -> dict | None:
     return {"key": key, "model": mdl, "provider": prov, "base_url": base}
 
 
+def claude_fallback() -> dict | None:
+    """Claude as the stand-in when the configured provider fails, or None.
+
+    None when no key is set, when switched off, or when the configured
+    provider already IS this Claude key - asking the same model twice is a
+    retry, and `_complete_live` already retries.
+    """
+    key = _env("AT_FALLBACK_API_KEY") or _env("ANTHROPIC_API_KEY")
+    if not key or _env("AT_FALLBACK", "1") == "0":
+        return None
+    if provider() == "anthropic" and key == api_key():
+        return None
+    return {"key": key, "provider": "anthropic",
+            "model": _env("AT_FALLBACK_MODEL") or FALLBACK_MODEL,
+            "base_url": (_env("AT_FALLBACK_BASE_URL")
+                         or DEFAULT_BASE["anthropic"]).rstrip("/")}
+
+
 def timeout_s() -> float:
     try:
         return max(10.0, float(_env("AT_LLM_TIMEOUT", 60)))
@@ -416,8 +462,10 @@ def timeout_s() -> float:
         return 60.0
 
 
-def _price(tok_in: int, tok_out: int) -> float:
-    pin, pout = PRICE_PER_MTOK.get(provider(), (0.0, 0.0))
+def _price(tok_in: int, tok_out: int, prov: str | None = None,
+           mdl: str | None = None) -> float:
+    pin, pout = PRICE_PER_MTOK_MODEL.get(
+        mdl or "", PRICE_PER_MTOK.get(prov or provider(), (0.0, 0.0)))
     return round(tok_in / 1e6 * pin + tok_out / 1e6 * pout, 6)
 
 
@@ -450,12 +498,18 @@ class LLMClient:
     # --------------------------------------------------------- capability
 
     def available(self) -> bool:
-        return self._transport is not None or bool(api_key())
+        return (self._transport is not None or bool(api_key())
+                or claude_fallback() is not None)
 
     def describe(self) -> dict:
         if self._transport is not None:
             return {"enabled": True, "provider": "injected-transport",
                     "model": "test", "why_disabled": None}
+        fb = claude_fallback()
+        if not api_key() and fb:
+            return {"enabled": True, "provider": "anthropic",
+                    "model": fb["model"], "base_url": fb["base_url"],
+                    "why_disabled": None, "fallback": None}
         if not api_key():
             # Agent-neutral on purpose: this client is shared, and naming one
             # agent here put "the EditingDirector runs its deterministic
@@ -467,7 +521,8 @@ class LLMClient:
                                      "can reason; each falls back to its own "
                                      "deterministic path")}
         return {"enabled": True, "provider": provider(), "model": model(),
-                "base_url": base_url(), "why_disabled": None}
+                "base_url": base_url(), "why_disabled": None,
+                "fallback": fb["model"] if fb else None}
 
     # ------------------------------------------------------------- calls
 
@@ -492,18 +547,41 @@ class LLMClient:
             except TypeError:
                 # transports written before images existed take two arguments
                 return self._transport(prompt, max_tokens)
+        fb = claude_fallback()
         if not api_key():
+            if fb:
+                return self._via_claude(fb, prompt, max_tokens, images,
+                                        "no primary API key configured")
             return LLMReply(text="", error="no API key configured")
         if images:
             skip = self._vision_skip()
             if skip:
-                return LLMReply(text="", error=skip)
+                return (self._via_claude(fb, prompt, max_tokens, images, skip)
+                        if fb else LLMReply(text="", error=skip))
             reply = self._complete_live(prompt, max_tokens, images, retries,
                                         effort, json_mode)
             self._vision_observe(reply)
-            return reply
-        return self._complete_live(prompt, max_tokens, images, retries,
-                                   effort, json_mode)
+        else:
+            reply = self._complete_live(prompt, max_tokens, images, retries,
+                                        effort, json_mode)
+        if reply.error and fb and not (reply.meta or {}).get("fallback_from"):
+            return self._via_claude(fb, prompt, max_tokens, images,
+                                    reply.error, discarded=reply)
+        return reply
+
+    def _via_claude(self, fb: dict, prompt: str, max_tokens: int,
+                    images: list[str] | None, why: str,
+                    discarded: LLMReply | None = None) -> LLMReply:
+        """Ask Claude what the configured provider could not answer."""
+        reply = self._complete_live(prompt, max_tokens, images, 2, None,
+                                    False, profile=fb)
+        if discarded is not None:
+            _carry_cost(reply, discarded)
+        why = " ".join(str(why).split())[:200]
+        if reply.error:
+            reply.error = f"{reply.error} (Claude fallback, after: {why})"
+        reply.meta = {**(reply.meta or {}), "fallback_from": why}
+        return reply
 
     # ------------------------------------------------ vision circuit breaker
     #
@@ -536,9 +614,11 @@ class LLMClient:
 
     def _complete_live(self, prompt: str, max_tokens: int,
                        images: list[str] | None, retries: int | None,
-                       effort: str | None, json_mode: bool) -> LLMReply:
+                       effort: str | None, json_mode: bool,
+                       profile: dict | None = None) -> LLMReply:
         """The network call with its retries - `complete` without the
-        injected transport or the vision breaker."""
+        injected transport or the vision breaker. `profile` sends it to
+        another provider (the Claude fallback) instead."""
         # 429 and 503 are TRANSIENT and routine on a free tier, not answers.
         # Groq allows 8,000 tokens a minute; the agents fire back to back, so
         # ContentStrategy + Story + Voiceover + Animation alone spent 8,880 in
@@ -552,7 +632,7 @@ class LLMClient:
         # they must go to the vision model `_http` picks, and a text model
         # given base64 frames fails differently and for a different reason.
         chain: list[str | None] = [None]
-        if not images:
+        if not images and profile is None:
             chain += fallback_models()
         spent: list[str] = []
         # One budget for the whole call, outside the chain loop and
@@ -569,7 +649,9 @@ class LLMClient:
                 began = time.monotonic()
                 try:
                     reply = self._http(prompt, max_tokens, images, alt,
-                                       effort, json_mode)
+                                       effort, json_mode,
+                                       **({"profile": profile}
+                                          if profile else {}))
                     if spent:
                         # the trace must show that the answer came from a
                         # stand-in, not from the model that was configured
@@ -587,7 +669,7 @@ class LLMClient:
                         # whole budget learning that again.
                         spent.append(f"{alt or model()}: {note}")
                         break
-                    if (exc.code == 400 and json_mode
+                    if (exc.code == 400 and json_mode and profile is None
                             and _json_mode_refused(_body_of(exc))):
                         # `response_format` makes the provider REFUSE a
                         # reply it cannot make valid JSON of, rather than
@@ -739,12 +821,14 @@ class LLMClient:
               images: list[str] | None = None,
               model_override: str | None = None,
               effort: str | None = None,
-              json_mode: bool = True) -> LLMReply:
+              json_mode: bool = True,
+              profile: dict | None = None) -> LLMReply:
         key, prov = api_key(), provider()
         use_model, use_base = model_override or model(), base_url()
         # A call carrying images goes to the vision model when one is
-        # configured separately - see `vision_profile` for why.
-        vp = vision_profile() if images else None
+        # configured separately - see `vision_profile` for why. The Claude
+        # fallback takes text and images alike.
+        vp = profile or (vision_profile() if images else None)
         if vp:
             key, prov = vp["key"], vp["provider"]
             use_model, use_base = vp["model"], vp["base_url"]
@@ -774,6 +858,10 @@ class LLMClient:
                 content.append({"type": "text", "text": prompt})
             body = {"model": use_model, "max_tokens": max_tokens,
                     "messages": [{"role": "user", "content": content}]}
+            if profile is not None:
+                body["max_tokens"] = max(max_tokens, FALLBACK_MIN_TOKENS)
+                body["output_config"] = {
+                    "effort": _env("AT_FALLBACK_EFFORT", "low")}
         else:
             headers["Authorization"] = f"Bearer {key}"
             path = "/v1/chat/completions"
@@ -829,7 +917,8 @@ class LLMClient:
             stop = choice.get("finish_reason")
 
         return LLMReply(text=text, tokens_in=tin, tokens_out=tout,
-                        usd=_price(tin, tout), stop_reason=stop,
+                        usd=_price(tin, tout, prov, use_model),
+                        stop_reason=stop,
                         meta={"provider": prov, "model": use_model})
 
 
