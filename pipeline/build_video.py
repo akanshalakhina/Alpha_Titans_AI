@@ -169,50 +169,72 @@ def good_video(path, min_bytes=1024):
 
 # ------------------------------------------------------------------- probe
 
-def probe_one(path):
-    def q(args):
-        rc, o = sh(["ffprobe", "-v", "error"] + args + [path], check=False)
-        return o.strip()
+def _rotation_of(stream):
+    """Display rotation in degrees, wherever this ffprobe version put it.
 
-    dur = q(["-show_entries", "format=duration", "-of", "csv=p=0"])
-    wh = q(["-select_streams", "v:0", "-show_entries", "stream=width,height",
-            "-of", "csv=p=0"])
-    rot = q(["-select_streams", "v:0", "-show_entries",
-             "stream_side_data=rotation", "-of", "csv=p=0"])
-    if not re.search(r"-?\d", rot or ""):
-        rot = q(["-show_entries", "stream_tags=rotate", "-of", "csv=p=0"])
-    codec = q(["-select_streams", "v:0", "-show_entries", "stream=codec_name",
-               "-of", "csv=p=0"])
-    rate = q(["-select_streams", "v:0", "-show_entries",
-              "stream=r_frame_rate", "-of", "csv=p=0"])
-    audio = q(["-select_streams", "a", "-show_entries", "stream=codec_name",
-               "-of", "csv=p=0"])
+    Newer ffprobe reports it in side_data_list (a "Display Matrix" entry with
+    a rotation field); older builds in tags.rotate; some only print the raw
+    displaymatrix. Missing it turns every phone clip "horizontal", which
+    gives a 16:9 canvas with the real vertical clip in blur bars.
+    """
+    for sd in stream.get("side_data_list") or []:
+        if "rotation" in sd:
+            try:
+                return int(round(float(sd["rotation"])))
+            except (TypeError, ValueError):
+                pass
+        dm = sd.get("displaymatrix") or ""
+        nums = re.findall(r"-?\d+", dm)
+        # rows "a b u / c d v / x y w"; a=0 and |b|=65536 means 90 degrees
+        if len(nums) >= 9 and nums[1] == "0" and abs(int(nums[2])) == 65536:
+            return -90 if int(nums[2]) > 0 else 90
+    tag = (stream.get("tags") or {}).get("rotate")
+    if tag and re.match(r"^-?\d+$", str(tag).strip()):
+        return int(str(tag).strip())
+    return 0
+
+
+def probe_one(path):
+    rc, o = sh(["ffprobe", "-v", "error", "-print_format", "json",
+                "-show_format", "-show_streams", path], check=False)
+    # stderr is merged into o; keep only the JSON object
+    try:
+        info = json.loads(o[o.index("{"):o.rindex("}") + 1])
+    except ValueError:
+        return None
+    streams = info.get("streams") or []
+    fmt = info.get("format") or {}
+    video = next((s for s in streams if s.get("codec_type") == "video"
+                  and not (s.get("disposition") or {}).get("attached_pic")),
+                 None)
+    if video is None:
+        return None
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    try:
+        w, h = int(video["width"]), int(video["height"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    rotation = _rotation_of(video)
+    dw, dh = (h, w) if abs(rotation) % 180 == 90 else (w, h)
+    try:
+        num, den = str(video.get("r_frame_rate") or "0/1").split("/")
+        fps = float(num) / float(den or 1)
+    except (ValueError, ZeroDivisionError):
+        fps = 0.0
+    try:
+        dur = float(fmt.get("duration") or video.get("duration") or 0)
+    except ValueError:
+        dur = 0.0
     # When the clip was actually recorded. Phones and cameras write this into
     # the container; it is the one honest signal for build order, because
     # footage of a build shot in sequence IS the build's narrative order.
-    shot = q(["-show_entries", "format_tags=creation_time", "-of", "csv=p=0"])
-    if not shot:
-        shot = q(["-select_streams", "v:0", "-show_entries",
-                  "stream_tags=creation_time", "-of", "csv=p=0"])
-    shot = (shot or "").splitlines()[0].strip() if shot else ""
-
-    try:
-        w, h = [int(x) for x in wh.splitlines()[0].split(",")[:2]]
-    except Exception:
-        return None
-    m = re.search(r"(-?\d+)", rot or "")
-    rotation = int(m.group(1)) if m else 0
-    dw, dh = (h, w) if abs(rotation) % 180 == 90 else (w, h)
-    try:
-        num, den = rate.split("/")
-        fps = float(num) / float(den or 1)
-    except Exception:
-        fps = 0.0
-    return dict(name=os.path.basename(path), duration=float(dur or 0),
+    shot = ((fmt.get("tags") or {}).get("creation_time")
+            or (video.get("tags") or {}).get("creation_time") or "")
+    return dict(name=os.path.basename(path), duration=dur,
                 coded=[w, h], rotation=rotation, display=[dw, dh],
-                codec=codec, fps=round(fps, 3),
-                audio=(audio.splitlines()[0] if audio else None),
-                recorded=shot or None,
+                codec=video.get("codec_name"), fps=round(fps, 3),
+                audio=(audio or {}).get("codec_name"),
+                recorded=str(shot).strip() or None,
                 mtime=round(os.path.getmtime(path), 3),
                 orientation="vertical" if dh > dw else "horizontal")
 
@@ -255,7 +277,8 @@ def stage_probe(args):
 
     orient = args.orient
     if orient == "auto":
-        orient = "vertical" if vdur > hdur else "horizontal"
+        # Phone footage of a build is vertical; a tie goes to vertical too.
+        orient = "vertical" if vdur >= hdur else "horizontal"
     canvas = [1080, 1920] if orient == "vertical" else [1920, 1080]
     if os.environ.get("AT_CANVAS"):
         try:
