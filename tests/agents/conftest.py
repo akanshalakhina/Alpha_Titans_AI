@@ -55,7 +55,10 @@ config.ensure_dirs()
 # per test happens after every import, so nothing can re-inject them.
 _LLM_ENV = ("AT_LLM_API_KEY", "AT_VISION_API_KEY", "AT_LLM_PROVIDER",
             "AT_LLM_MODEL", "AT_LLM_BASE_URL", "AT_VISION_PROVIDER",
-            "AT_VISION_MODEL", "AT_VISION_BASE_URL")
+            "AT_VISION_MODEL", "AT_VISION_BASE_URL",
+            # the Claude fallback is a model too
+            "AT_FALLBACK_API_KEY", "ANTHROPIC_API_KEY", "AT_FALLBACK_MODEL",
+            "AT_FALLBACK_BASE_URL")
 
 
 @pytest.fixture(autouse=True)
