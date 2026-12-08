@@ -97,6 +97,11 @@ jobs:
       - name: Cloud suite
         run: python -m pytest tests/cloud -q --tb=short -rf
 
+      # Competitor research subsystem (research/): schema, append-only raw
+      # tables, citation rules, layer checkers. Standard library only.
+      - name: Research suite
+        run: python -m pytest tests/research -q --tb=short -rf
+
       # tests/e2e is NOT run here. It drives a real browser through
       # Playwright, which is neither installed nor in requirements.txt,
       # and adding it would mean a new dependency plus a browser

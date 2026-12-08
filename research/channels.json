@@ -1,0 +1,15 @@
+{
+  "_note": "Competitor channels to research. Handles as shown on YouTube. Add or remove freely; nothing else needs to change.",
+  "channels": [
+    {"handle": "@AustrianBrickFan", "why": "silent daily speed builds"},
+    {"handle": "@brickbuilder23", "why": "speed builds (Brick Builder)"},
+    {"handle": "@JKBrickworks", "why": "original moving models, instructions"},
+    {"handle": "@BRIKLE", "why": "instruction-led builds, mechanism Shorts"},
+    {"handle": "@LevicBricks", "why": "mid-size set speed builds"},
+    {"handle": "@Brick_Crafts", "why": "large city build vlog"},
+    {"handle": "@CNBRICK", "why": "very high volume"}
+  ],
+  "reference_videos": [
+    {"video_id": "z3qBiBizGXw", "why": "shared by Ayansh as the expected style"}
+  ]
+}
