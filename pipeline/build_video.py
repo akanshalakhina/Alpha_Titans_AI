@@ -47,7 +47,15 @@ import sys
 T = float(os.environ.get("AT_XFADE_T") or 0.4)      # crossfade length, seconds
 FPS = 30
 CRF = os.environ.get("AT_CRF") or "18"
-PRESET = os.environ.get("AT_PRESET") or "fast"
+# x264 speed. "veryfast" encodes about twice as fast as "fast" for a few
+# per cent more bytes at the same CRF; the parts are intermediates that the
+# join re-encodes, so they use the fastest preset at a lower (better) CRF.
+PRESET = os.environ.get("AT_PRESET") or "veryfast"
+PART_PRESET = os.environ.get("AT_PART_PRESET") or "ultrafast"
+PART_CRF = os.environ.get("AT_PART_CRF") or "16"
+# segments cut at the same time (each ffmpeg is itself multi-threaded)
+CUT_JOBS = max(1, int(os.environ.get("AT_CUT_JOBS")
+                      or min(4, max(1, (os.cpu_count() or 2) // 2))))
 XFADES = ([x for x in os.environ["AT_XFADES"].split(",") if x]
           if os.environ.get("AT_XFADES") else
           ["fadewhite", "fade", "wipeup", "smoothleft", "fade", "fadewhite",
@@ -74,8 +82,34 @@ FONT = _default_font()
 VIDEO_EXT = (".mov", ".mp4", ".m4v", ".avi", ".mkv")
 
 # window scoring / selection
+ZOOM_PUSH = 0.12      # a push-in ends 12% closer than it starts
+ZOOM_CLOSE = 1.18     # a close-up crops to the centre 85% of the frame
 MIN_SEG = 2.5
 MAX_SEG = 12.0
+# A long clip is not one shot. When a clip's share of the target is more than
+# MAX_SEG and the clip is long enough to give it, it is cut into several short
+# shots spread through the clip, in the order they happen, instead of one
+# 12-second window. A single 10-minute build take used to come out as one
+# 12s shot; it now comes out as quick cuts that follow the build to the end.
+REEL_SHOT = float(os.environ.get("AT_SHOT") or 3.0)
+# The LEGO Shorts that get the most views show the build fast and let the
+# result play at real speed. With one long take that means:
+#   build   short shots through the clip, sped up BUILD_SPEED x
+#   ending  PAYOFF_LEN s from the last PAYOFF_SHARE of the clip, the most
+#           complete state the footage reaches, at real speed
+# The opener stays the liveliest shot. Taking it from the end of the clip
+# was tried (8 Dec): on IMG_0050 the last stretch is still assembly, so it
+# opened on a loose part. Knowing where the model is finished needs the
+# vision pass; this file only knows motion.
+BUILD_SPEED = float(os.environ.get("AT_BUILD_SPEED") or 2.0)
+PAYOFF_LEN = 6.0
+PAYOFF_SHARE = 0.12
+# Text drawn on the first and last shot when nobody supplied captions, so a
+# build with no script and no vision pass still opens on a hook and ends on
+# a question. AT_DEFAULT_CAPTIONS=0 turns it off.
+DEFAULT_CAPTIONS = os.environ.get("AT_DEFAULT_CAPTIONS", "1") != "0"
+HOOK_TEXT = os.environ.get("AT_HOOK_TEXT") or "Watch this build come to life"
+END_TEXT = os.environ.get("AT_END_TEXT") or "Would you build this?"
 # freezedetect's own output stays in the manifest and still steers window
 # selection inside a clip, but it is NOT used to reject one: at its -38dB noise
 # threshold it calls a slow pan 98% frozen and a locked-off interview 100%
@@ -286,7 +320,9 @@ def stage_probe(args):
             canvas = [cw, chh]
         except ValueError:
             pass
-    target = 58.0 if orient == "vertical" else 120.0
+    # About a minute either way: the LEGO Shorts with the most views run
+    # 0:53-1:42 (median 1:10); a horizontal cut is no reason to double it.
+    target = 58.0 if orient == "vertical" else 60.0
 
     m = dict(src=os.path.abspath(args.src), out=os.path.abspath(args.out),
              orientation=orient, canvas=canvas, target=target,
@@ -475,6 +511,53 @@ def best_window(c, length):
     return best
 
 
+def best_window_in(c, length, lo, hi):
+    """Like best_window, but only inside [lo, hi] of the clip."""
+    length = min(length, hi - lo)
+    best = (round(lo, 2), round(lo + length, 2), -1.0)
+    t = lo
+    while t + length <= hi + 1e-6:
+        s = window_score(c, t, t + length)
+        if s > best[2]:
+            best = (round(t, 2), round(t + length, 2), round(s, 3))
+        t += 0.2
+    return best
+
+
+def can_split(c, want):
+    """True when one window cannot carry this clip's share of the target."""
+    return want > MAX_SEG and c["duration"] >= 2 * MAX_SEG
+
+
+def split_shots(c, want, ends=False):
+    """Short shots through one long clip: [(start, end, score, speed, role)].
+
+    The clip is divided into equal stretches and the liveliest moment of
+    each is taken, so the shots run in the order they were filmed. Each
+    build shot covers REEL_SHOT * BUILD_SPEED seconds of footage and plays
+    in REEL_SHOT seconds. With `ends`, the final PAYOFF_SHARE of the clip
+    is kept back for an ending played last at real speed.
+    """
+    dur = c["duration"]
+    step = max(REEL_SHOT - T, 0.5)            # each crossfade eats T
+    span = dur
+    budget = want
+    out = []
+    if ends:
+        span = dur * (1.0 - PAYOFF_SHARE)
+        budget -= PAYOFF_LEN - T
+        a, b, sc = best_window_in(c, PAYOFF_LEN, span, dur)
+        out.append((a, b, sc, 1.0, "ending"))
+    src = REEL_SHOT * BUILD_SPEED
+    n = int(round(max(budget, 0) / step))
+    n = min(n, int(span // (src * 1.2)))
+    if n < 2:
+        return out or None
+    build = [best_window_in(c, src, span * i / n, span * (i + 1) / n)
+             + (BUILD_SPEED, "build") for i in range(n)]
+    return build + out
+
+
 def stage_plan(args):
     m = load(args.out)
     if any("mean_ydif" not in c for c in m["clips"]):
@@ -535,9 +618,10 @@ def stage_plan(args):
     # ratio, which is what makes a mixed batch cut into something coherent.
     weights = {c["name"]: max(c["mean_ydif"], 0.25) ** 0.5 for c in usable}
     wsum = sum(weights.values())
-    lengths = {}
+    lengths, wants = {}, {}
     for c in usable:
         want = target * weights[c["name"]] / wsum
+        wants[c["name"]] = want
         lengths[c["name"]] = max(MIN_SEG, min(MAX_SEG, want, c["duration"]))
 
     # If that undershoots the target, grow the clips that have room.
@@ -555,7 +639,26 @@ def stage_plan(args):
                                      lengths[c["name"]] + add)
 
     segs = []
+    # The ending comes from the clip filmed last among the long ones: its
+    # final stretch is the most complete state of the build.
+    long_ones = [c for c in usable if can_split(c, wants[c["name"]])]
+    ends_clip = (max(long_ones, key=lambda c: (c.get("recorded") or "",
+                                               c["name"]))["name"]
+                 if long_ones else None)
     for c in usable:
+        shots = (split_shots(c, wants[c["name"]], ends=c["name"] == ends_clip)
+                 if c in long_ones else None)
+        if shots:
+            for a, b, score, speed, role in shots:
+                segs.append(dict(clip=c["name"], start=a, end=b,
+                                 duration=round((b - a) / speed, 2),
+                                 score=score, speed=speed, role=role,
+                                 orientation=c["orientation"],
+                                 slowmo=bool(c.get("slowmo")),
+                                 mean_ydif=c["mean_ydif"],
+                                 reason=("%s: %.1fs of footage at %gx"
+                                         % (role, b - a, speed))))
+            continue
         a, b, score = best_window(c, lengths[c["name"]])
         segs.append(dict(clip=c["name"], start=a, end=b,
                          duration=round(b - a, 2), score=score,
@@ -583,17 +686,21 @@ def stage_plan(args):
 
     mode = getattr(args, "sequence", None) or "hook"
     have_times = sum(1 for c in usable if c.get("recorded"))
+    # The ending shot stays last whatever the order mode.
+    closer = [s for s in segs if s.get("role") == "ending"]
+    segs = [s for s in segs if s.get("role") != "ending"]
 
     if mode == "recorded" and have_times >= 2:
-        ordered = sorted(segs, key=lambda s: (shot_key(s), s["clip"]))
+        ordered = sorted(segs, key=lambda s: (shot_key(s), s["clip"],
+                                               s["start"]))
         how = "chronological by recording time (%d of %d clips carry one)" % (
             have_times, len(usable))
     elif mode == "recorded":
-        ordered = sorted(segs, key=lambda s: s["clip"])
+        ordered = sorted(segs, key=lambda s: (s["clip"], s["start"]))
         how = ("upload order - only %d clip(s) carry a recording timestamp, "
                "so there is nothing to sort chronologically" % have_times)
     elif mode == "uploaded":
-        ordered = sorted(segs, key=lambda s: s["clip"])
+        ordered = sorted(segs, key=lambda s: (s["clip"], s["start"]))
         how = "exactly the order you uploaded them in"
     else:
         slow = [s for s in segs if s["slowmo"]]
@@ -606,16 +713,20 @@ def stage_plan(args):
             # decides everything after it
             hook = picked[:1]
             middle = sorted([x for x in rest if x is not hook[0]],
-                            key=lambda s: s["clip"])
+                            key=lambda s: (s["clip"], s["start"]))
             how = ("%s opens - the vision pass picked it as the hook; the rest "
                    "follow upload order%s" % (forced, ", slow-motion last"
                                               if slow else ""))
         else:
             hook = rest[:1]
-            middle = sorted(rest[1:], key=lambda s: s["clip"])
+            middle = sorted(rest[1:], key=lambda s: (s["clip"], s["start"]))
             how = "liveliest clip opens, then upload order%s" % (
                 ", slow-motion last" if slow else "")
         ordered = hook + middle + slow
+    if closer:
+        how += "; the build plays at %gx and the last %.0fs at real speed" % (
+            BUILD_SPEED, PAYOFF_LEN)
+    ordered = ordered + closer
 
     for i, s in enumerate(ordered, 1):
         s["index"] = i
@@ -839,10 +950,24 @@ def overlay_chain(seg, canvas, overlays, first_input=1):
 def fit_filter(seg, canvas, crop=None, overlays=None):
     """Filter chain putting one segment on the canvas, captioned."""
     cw, ch = canvas
-    pre = "trim=start=%f:end=%f,setpts=PTS-STARTPTS" % (seg["start"], seg["end"])
+    speed = float(seg.get("speed") or 1.0)
+    if seg.get("ramp_hold") and seg.get("ramp_k"):
+        # a speed ramp: real speed for `ramp_hold` seconds, then `ramp_k`x.
+        # `speed` stays the average, so the shot's length is unchanged.
+        a, k = float(seg["ramp_hold"]), float(seg["ramp_k"])
+        retime = ("'if(lt((PTS-STARTPTS)*TB,%g),PTS-STARTPTS,"
+                  "(%g+((PTS-STARTPTS)*TB-%g)/%g)/TB)'" % (a, a, a, k))
+    else:
+        retime = ("PTS-STARTPTS" if speed == 1.0
+                  else "(PTS-STARTPTS)/%g" % speed)
+    pre = "trim=start=%f:end=%f,setpts=%s" % (seg["start"], seg["end"], retime)
     if crop:
         pre += ",crop=%d:%d:%d:%d" % tuple(crop)
     pre += ",fps=%d" % FPS
+    # a per-shot grade (brightness/colour/sharpness) measured upstream;
+    # absent on older manifests, which therefore render exactly as before
+    if seg.get("look"):
+        pre += "," + seg["look"]
 
     same = (seg["orientation"] == ("vertical" if ch > cw else "horizontal"))
     if same and not crop:
@@ -868,17 +993,34 @@ def fit_filter(seg, canvas, crop=None, overlays=None):
             return chain, label, []
         return chain + (frag % label), out, ins
 
+    # zoom: "push" is a slow push-in over the shot, "close" a steady
+    # close-up on the centre. Absent on older manifests: no change.
+    vlabel = "[v]"
+    zoom = seg.get("zoom")
+    if zoom in ("push", "close"):
+        frames = max(1, int(round((seg["end"] - seg["start"]) / speed * FPS)))
+        z = ("1+%g*on/%d" % (ZOOM_PUSH, frames) if zoom == "push"
+             else "%g" % ZOOM_CLOSE)
+        body += (";[v]zoompan=z='%s':x='iw/2-(iw/zoom/2)':"
+                 "y='ih/2-(ih/zoom/2)':d=1:s=%dx%d:fps=%d,setsar=1[vz]"
+                 % (z, cw, ch, FPS))
+        vlabel = "[vz]"
+
     text = seg.get("caption") or ""
     if not text:
-        return _with_overlays(body, "[v]")
+        return _with_overlays(body, vlabel)
     # vertical output keeps captions clear of the platform UI
     y = "h-470" if ch > cw else "h-160"
     size = 56 if ch > cw else 48
-    dur = seg["end"] - seg["start"]
-    body += (";[v]drawtext=fontfile=%s:text='%s':fontsize=%d:fontcolor=white:"
-             "borderw=3:bordercolor=black@0.7:x=(w-text_w)/2:y=%s:"
+    dur = (seg["end"] - seg["start"]) / speed
+    a, b = 0.25, max(dur - 0.35, 0.5)
+    # animated: the line fades in while rising 24px, and fades out
+    body += (";%sdrawtext=fontfile=%s:text='%s':fontsize=%d:fontcolor=white:"
+             "borderw=3:bordercolor=black@0.7:x=(w-text_w)/2:"
+             "y=%s+24*max(0\\,1-(t-%.2f)/0.3):"
+             "alpha='min(1\\,max(0\\,min((t-%.2f)/0.3\\,(%.2f-t)/0.25)))':"
              "enable='between(t\\,%.2f\\,%.2f)'[vc]"
-             % (esc_path(FONT), esc(text), size, y, 0.25, max(dur - 0.35, 0.5)))
+             % (vlabel, esc_path(FONT), esc(text), size, y, a, a, b, a, b))
     return _with_overlays(body, "[vc]")
 
 
@@ -891,7 +1033,15 @@ def stage_cut(args):
     if os.path.exists(cj):
         with open(cj) as f:
             caps = json.load(f)
-    if len(caps) < len(m["segments"]) or not all(str(c).strip() for c in caps):
+    if not os.path.exists(cj) and DEFAULT_CAPTIONS and m["segments"]:
+        caps = [""] * len(m["segments"])
+        caps[0] = HOOK_TEXT
+        if len(caps) > 1:
+            caps[-1] = END_TEXT
+        print("No captions.json - opening on \"%s\"%s."
+              % (HOOK_TEXT, ' and closing on "%s"' % END_TEXT
+                 if len(caps) > 1 else ""))
+    elif len(caps) < len(m["segments"]) or not all(str(c).strip() for c in caps):
         print("WARNING: captions.json is missing or incomplete - segments will "
               "render without captions.")
     for s, cap in zip(m["segments"], caps + [""] * len(m["segments"])):
@@ -916,7 +1066,7 @@ def stage_cut(args):
         return
     print("Rendering %d segment(s); %d already done."
           % (len(pending), len(m["segments"]) - len(pending)))
-    for s, dest in pending:
+    def _cut_one(s, dest):
         src = os.path.join(m["src"], s["clip"])
         # Seek BEFORE opening the clip. `trim` alone decodes from second 0
         # up to the in-point, so a shot at 19 minutes decoded 19 minutes
@@ -931,11 +1081,20 @@ def stage_cut(args):
         sh(["ffmpeg", "-nostdin", "-v", "error", "-y",
             "-ss", "%.3f" % lead, "-i", src] + extra +
            ["-filter_complex", fc, "-map", out_label, "-an",
-            "-c:v", "libx264", "-preset", PRESET, "-crf", CRF,
+            "-c:v", "libx264", "-preset", PART_PRESET, "-crf", PART_CRF,
             "-profile:v", "high", "-pix_fmt", "yuv420p", dest])
         print("  p%02d  %-18s %.1f-%.1f  %s"
               % (s["index"], s["clip"], s["start"], s["end"],
-                 s["caption"] or "(no caption)"))
+                 s["caption"] or "(no caption)"), flush=True)
+
+    if CUT_JOBS > 1 and len(pending) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=CUT_JOBS) as pool:
+            for f in [pool.submit(_cut_one, s, d) for s, d in pending]:
+                f.result()               # a failed part stops the stage
+    else:
+        for s, dest in pending:
+            _cut_one(s, dest)
     print("Done. Run `cut` again if it stopped early, then `join`.")
 
 

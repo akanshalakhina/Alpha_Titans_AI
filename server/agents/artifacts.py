@@ -1645,6 +1645,8 @@ class SegmentRenderSpec(BaseModel):
     caption: str
     orientation: Literal["vertical", "horizontal"]
     cache_key: str
+    # why the editor chose it; read by the finish step to find the reveal
+    reason: str = ""
     # Graphics over this segment, already resolved from beats. Empty is
     # the normal case; the renderer then builds exactly the filtergraph
     # it always has.

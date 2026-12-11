@@ -57,6 +57,7 @@ import time
 from .artifacts import (Artifact, ClipAnalysisSet, ContentStrategy, Cost,
                         Decision, ResearchReport, Story, StoryBeat,
                         VisionAnalysis)
+from . import playbook as PB
 from .base import Agent, AgentContext
 from .tools.untrusted import screen_problem
 from .trace import TraceSpan
@@ -254,8 +255,10 @@ class StoryAgent(Agent):
         Blind JSON pasting is how an agent ends up reasoning over fields it
         does not understand and citing ids that were never real.
         """
+        vertical = clip_set.orientation == "vertical"
         return PROMPT.format(
-            strategy=self._strategy_section(strategy),
+            strategy=self._strategy_section(strategy)
+            + PB.section("story", vertical=vertical),
             vision=self._vision_section(vision, clip_set),
             research=self._research_section(research),
             names=", ".join(names) or "(none)")

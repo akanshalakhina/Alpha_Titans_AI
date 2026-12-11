@@ -1,0 +1,230 @@
+"""The Distribution Manager: where each video goes, when, and who approves it.
+
+The brief's last role takes the finished package and plans its release:
+the right file and caption for each platform, a posting calendar, and an
+approval step so nothing goes out that a person has not signed off. The
+team publishes by hand for now (YouTube upload is not automated), so this
+writes the PLAN, `posting_plan.md` / `posting_plan.json`, beside the
+package, and `python -m agents.runner approve` ticks items off.
+
+WHAT GOES WHERE
+---------------
+* the long video  -> YouTube (main channel video)
+* each Short      -> YouTube Shorts and Instagram Reels (same vertical
+                     file; Reels allow up to 90s, ours are ~25s)
+
+The branded copy is posted when there is one; the plain render otherwise.
+Captions come from the growth pack, so they carry only what the agents saw
+in the footage. Instagram gets #Reels in place of #Shorts.
+
+WHEN
+----
+The long video goes out first (day 1, evening), then one Short a day, so
+the channel has something new daily and each Short can point back to the
+long video. The times are a default, NOT a measurement: the channel data
+we can read is daily, not hourly, so the best hour is unknown. The plan
+says so.
+
+APPROVAL
+--------
+Every entry starts "awaiting approval". A video the Critic escalated is
+marked "needs review" and cannot be approved until someone has watched it
+(`approve --force` records that they did).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from pathlib import Path
+
+PLAN_JSON = "posting_plan.json"
+PLAN_MD = "posting_plan.md"
+LONG_TIME = "18:00"
+SHORT_TIME = "19:00"
+TZ = "IST"
+TIME_NOTE = ("posting times are a default, not measured: the channel data "
+             "available is per day, not per hour")
+IG_HASHTAGS_MAX = 5
+# the brief's deliverables: YouTube master + Shorts, Instagram Reels, TikTok
+# and Facebook. The same rendered file serves each (16:9 long, 9:16 short);
+# what differs per platform is the caption style.
+CAPTION_STYLE = {"youtube": "youtube", "youtube_shorts": "youtube",
+                 "instagram_reels": "instagram", "tiktok": "tiktok",
+                 "facebook": "facebook", "facebook_reels": "facebook"}
+
+
+def _growth(item: dict) -> dict:
+    p = item.get("growth")
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8")) if p else {}
+    except Exception:                                       # noqa: BLE001
+        return {}
+
+
+def _caption(pack: dict, platform: str) -> str:
+    desc = (pack.get("description") or "").strip()
+    tags = list(pack.get("hashtags") or [])
+    if platform in ("instagram", "tiktok", "facebook"):
+        swap = {"instagram": "#Reels", "facebook": "#Reels", "tiktok": None}
+        tags = [swap[platform] if t == "#Shorts" else t for t in tags]
+        tags = [t for t in tags if t][:IG_HASHTAGS_MAX]
+        # the description without its hashtag line: Instagram gets its own
+        body = "\n".join(ln for ln in desc.splitlines()
+                         if ln.strip() and not ln.strip().startswith("#"))
+        return "\n\n".join(x for x in (body or pack.get("title") or "",
+                                        " ".join(tags)) if x)
+    return desc
+
+
+def build_plan(record: dict, *, start: dt.date | None = None) -> dict:
+    items = [i for i in record.get("items") or [] if i.get("video")]
+    start = start or (dt.date.today() + dt.timedelta(days=1))
+    longs = [i for i in items if i["kind"] == "long"]
+    shorts = [i for i in items if i["kind"] == "short"]
+    entries = []
+    day = 0
+    for it in longs:
+        d = start + dt.timedelta(days=day)
+        entries.append(_entry(it, "youtube", d, LONG_TIME))
+        entries.append(_entry(it, "facebook", d, LONG_TIME))
+        day += 1
+    for it in shorts:
+        d = start + dt.timedelta(days=day if longs else day)
+        entries.append(_entry(it, "youtube_shorts", d, SHORT_TIME))
+        entries.append(_entry(it, "instagram_reels", d, SHORT_TIME))
+        entries.append(_entry(it, "tiktok", d, SHORT_TIME))
+        entries.append(_entry(it, "facebook_reels", d, SHORT_TIME))
+        day += 1
+    series = _series(longs, shorts)
+    if series:
+        for e in entries:
+            part = series["parts"].get(e["item"])
+            if part and e["kind"] == "short":
+                e["caption"] = (f"{series['name']}, part {part} of "
+                                f"{len(shorts)}. Full build on the channel."
+                                f"\n\n{e['caption']}")
+    return {"package_id": record.get("package_id"), "time_note": TIME_NOTE,
+            "timezone": TZ, "entries": entries, "series": series,
+            "next_series": _next_series()}
+
+
+def _series(longs: list[dict], shorts: list[dict]) -> dict | None:
+    """The day's Shorts are stages of ONE build, so they run as a mini
+    series (part 1, 2, 3 in build order) that points at the long video."""
+    if len(shorts) < 2:
+        return None
+    name = ""
+    for it in longs + shorts:
+        name = (_growth(it).get("title") or "").split(":")[0].strip()
+        if name:
+            break
+    name = name or "Today's build"
+    return {"name": name,
+            "parts": {it["job_id"]: k for k, it in enumerate(shorts, 1)}}
+
+
+def _next_series() -> list[str]:
+    """Series ideas from what the channel's own numbers favour."""
+    try:
+        from .playbook import INSIGHTS_PATH
+        d = json.loads(Path(INSIGHTS_PATH).read_text(encoding="utf-8"))
+    except Exception:                                       # noqa: BLE001
+        return []
+    out = []
+    for i in d.get("ideas") or []:
+        t = i.get("idea") or ""
+        if "share them more than the rest:" in t:
+            words = [w.strip() for w in t.split(":")[-1].split(",") if w.strip()]
+            if words:
+                out.append(f"A series on LEGO {' '.join(words[:2])} builds "
+                           f"(the channel's best first weeks share these "
+                           f"words; {i.get('evidence', '')})")
+        if t.startswith("Make more like"):
+            out.append(t.replace("Make more like", "A series in the style of")
+                       .split(":")[0])
+    return out[:3]
+
+
+def _entry(it: dict, platform: str, day: dt.date, at: str) -> dict:
+    pack = _growth(it)
+    escalated = it.get("status") != "done" or it.get("verdict") not in (None, "PASS")
+    return {
+        "item": it["job_id"], "kind": it["kind"], "platform": platform,
+        "date": day.isoformat(), "time": at,
+        "file": it.get("branded") or it.get("video"),
+        # the YouTube thumbnail, or the cover image of a Short / Reel
+        "thumbnail": it.get("thumbnail"),
+        "title": pack.get("title") or "",
+        "caption": _caption(pack, CAPTION_STYLE.get(platform, "youtube")),
+        "tags": (pack.get("tags") or []) if platform == "youtube" else [],
+        "critic": f"{it.get('verdict')} {it.get('score')}",
+        "status": "needs review" if escalated else "awaiting approval",
+        "approved_by": None,
+    }
+
+
+def to_markdown(plan: dict) -> str:
+    L = [f"# Posting plan: {plan['package_id']}", "",
+         f"Times in {plan['timezone']}. Note: {plan['time_note']}.", "",
+         "| Date | Time | Platform | Video | Critic | Status |",
+         "|---|---|---|---|---|---|"]
+    for e in plan["entries"]:
+        L.append(f"| {e['date']} | {e['time']} | {e['platform']} | "
+                 f"{e['item']} | {e['critic']} | {e['status']} |")
+    L.append("")
+    for e in plan["entries"]:
+        L += [f"## {e['date']} {e['time']} - {e['platform']} - {e['item']}", "",
+              f"- File: `{Path(e['file']).name if e['file'] else '-'}`"]
+        if e["title"]:
+            L.append(f"- Title: {e['title']}")
+        if e["tags"]:
+            L.append(f"- Tags: {', '.join(e['tags'])}")
+        L += ["", "Caption:", "", "```", e["caption"] or "(none)", "```", ""]
+    if plan.get("series"):
+        L += [f"**Mini-series:** {plan['series']['name']}, "
+              f"{len(plan['series']['parts'])} parts (the day's Shorts, in "
+              "build order), each pointing to the long video.", ""]
+    if plan.get("next_series"):
+        L += ["**Series ideas for the next days:**", ""]
+        L += [f"- {x}" for x in plan["next_series"]] + [""]
+    L += ["To approve an item after watching it:", "",
+          "```", f"python -m agents.runner approve --package {plan['package_id']} "
+          "--item <item> --by <name>", "```", ""]
+    return "\n".join(L)
+
+
+def write_plan(record: dict, pkg_dir, *, start: dt.date | None = None) -> Path:
+    pkg = Path(pkg_dir)
+    old = {}
+    if (pkg / PLAN_JSON).exists():           # keep approvals already given
+        try:
+            for e in json.loads((pkg / PLAN_JSON).read_text())["entries"]:
+                old[(e["item"], e["platform"])] = e
+        except Exception:                                   # noqa: BLE001
+            old = {}
+    plan = build_plan(record, start=start)
+    for e in plan["entries"]:
+        prev = old.get((e["item"], e["platform"]))
+        if prev and prev.get("status") == "approved":
+            e["status"], e["approved_by"] = "approved", prev.get("approved_by")
+    (pkg / PLAN_JSON).write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    (pkg / PLAN_MD).write_text(to_markdown(plan), encoding="utf-8")
+    return pkg / PLAN_MD
+
+
+def approve(pkg_dir, item: str, by: str, *, force: bool = False) -> list[dict]:
+    """Mark every platform entry of `item` approved. Returns them."""
+    pkg = Path(pkg_dir)
+    plan = json.loads((pkg / PLAN_JSON).read_text(encoding="utf-8"))
+    hit = [e for e in plan["entries"] if e["item"] == item]
+    if not hit:
+        raise KeyError(f"no item {item!r} in the plan")
+    for e in hit:
+        if e["status"] == "needs review" and not force:
+            raise PermissionError(
+                f"{item} was escalated by the Critic; watch it, then use --force")
+        e["status"], e["approved_by"] = "approved", by
+    (pkg / PLAN_JSON).write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    (pkg / PLAN_MD).write_text(to_markdown(plan), encoding="utf-8")
+    return hit

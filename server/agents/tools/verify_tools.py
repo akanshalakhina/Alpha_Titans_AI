@@ -97,7 +97,10 @@ def loudness(path: str | Path) -> float | None:
 
 def black_frames(path: str | Path) -> tuple[bool, str]:
     rc, out = extras_mod.run([FFMPEG, "-nostdin", "-v", "error", "-i", str(path),
-                              "-vf", "blackdetect=d=0.3", "-f", "null", "-"])
+                              # small frames: a black frame is black at any
+                              # size, and the full-size pass took ~40 s
+                              "-vf", "scale=320:-2,blackdetect=d=0.3",
+                              "-f", "null", "-"])
     text = (out or "").strip()
     return bool(text), text[:400]
 

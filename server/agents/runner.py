@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import shutil
 import sys
 import uuid
@@ -323,9 +324,48 @@ def _cli() -> int:
                    choices=["draft", "standard", "high", "master"])
     r.add_argument("--target", type=float, default=None)
     r.add_argument("--title", default="ALPHA_TITANS")
+    # What the footage is. The agents are domain-neutral and say "unspecified"
+    # when this is empty, which on 8 Dec gave a LEGO build the title
+    # "Unexpected Moments in Everyday Life". This channel only films LEGO and
+    # robotics builds, so that is the default here; AT_DOMAIN or --domain ""
+    # overrides it.
+    r.add_argument("--domain", default=os.environ.get(
+        "AT_DOMAIN", "LEGO and robotics builds for the Alpha Titans channel"))
     r.add_argument("--force-open", default=None,
                    help="pin a clip to open the cut (used to demonstrate a "
                         "genuinely weak hook)")
+
+    k = sub.add_parser("package", help="one long video + N Shorts from the "
+                                       "same footage, each branded and with "
+                                       "a growth pack")
+    k.add_argument("--src", required=True, help="folder of source clips")
+    k.add_argument("--job-id", required=True,
+                   help="package id; items are <id>-long, <id>-s1 ...")
+    k.add_argument("--root")
+    k.add_argument("--shorts", type=int, default=3)
+    k.add_argument("--no-long", action="store_true")
+    k.add_argument("--max-revisions", type=int, default=2)
+    k.add_argument("--resolution", default="1080p",
+                   choices=["720p", "1080p", "1440p", "4k"])
+    k.add_argument("--quality", default="high",
+                   choices=["draft", "standard", "high", "master"])
+    k.add_argument("--title", default="ALPHA_TITANS")
+    k.add_argument("--domain", default=os.environ.get(
+        "AT_DOMAIN", "LEGO and robotics builds for the Alpha Titans channel"))
+
+    ap_ = sub.add_parser("approve", help="approve a package item for posting "
+                                        "(after a person has watched it)")
+    ap_.add_argument("--package", required=True, help="package id")
+    ap_.add_argument("--item", required=True, help="e.g. <id>-s1")
+    ap_.add_argument("--by", required=True, help="who approved it")
+    ap_.add_argument("--force", action="store_true",
+                     help="approve an item the Critic escalated")
+    ap_.add_argument("--root")
+
+    cr = sub.add_parser("channel-report", help="the channel's numbers from "
+                                              "BigQuery, with growth ideas")
+    cr.add_argument("--out", default=None,
+                    help="folder for channel_report.md (default outputs/channel)")
 
     s = sub.add_parser("resume", help="continue from the last checkpoint")
     s.add_argument("--job-id", required=True)
@@ -352,7 +392,8 @@ def _cli() -> int:
         settings = JobSettings(
             orientation=args.orientation, resolution=args.resolution,
             quality=args.quality, target_seconds=args.target,
-            title=args.title, force_opening_clip=args.force_open)
+            title=args.title, domain=args.domain,
+            force_opening_clip=args.force_open)
         job = make_job(Path(args.src), args.job_id, root, settings,
                        max_revisions=args.max_revisions)
         save_settings(job)
@@ -366,6 +407,57 @@ def _cli() -> int:
                         on_line=lambda ln: print("   " + ln))
         _print_final(final, job.job_id, root)
         return 0 if final.get("status") == "done" else 1
+
+    if args.cmd == "package":
+        from .package import run_package
+        settings = JobSettings(resolution=args.resolution,
+                               quality=args.quality, title=args.title,
+                               domain=args.domain)
+        rec = run_package(Path(args.src), args.job_id, shorts=args.shorts,
+                          long=not args.no_long, base_settings=settings,
+                          root=root, max_revisions=args.max_revisions)
+        print()
+        print("=" * 70)
+        for it in rec["items"]:
+            print(f"{it['job_id']:<28} {it['status']:<7} "
+                  f"{it['verdict'] or '-':<6} score={it['score']}")
+            for key in ("video", "branded", "sheet"):
+                if it.get(key):
+                    print(f"    {key:<8} {it[key]}")
+            if it.get("error"):
+                print(f"    error    {it['error']}")
+        if rec.get("note"):
+            print(f"note: {rec['note']}")
+        if rec.get("posting_plan"):
+            print(f"posting plan: {rec['posting_plan']}")
+        print("=" * 70)
+        return 0 if rec.get("done") else 1
+
+    if args.cmd == "channel-report":
+        from . import channel_report
+        out = Path(args.out) if args.out else (
+            Path(__file__).resolve().parents[2] / "outputs" / "channel")
+        try:
+            path = channel_report.write_report(out)
+        except Exception as e:                      # noqa: BLE001
+            print(f"channel report failed: {e}")
+            return 1
+        print(path.read_text(encoding="utf-8"))
+        return 0
+
+    if args.cmd == "approve":
+        from . import distribution
+        _s, pkg_dir = job_paths(args.package, root)
+        try:
+            hit = distribution.approve(pkg_dir, args.item, args.by,
+                                       force=args.force)
+        except (KeyError, PermissionError, FileNotFoundError) as e:
+            print(f"not approved: {e}")
+            return 1
+        for e in hit:
+            print(f"approved {e['item']} for {e['platform']} on "
+                  f"{e['date']} {e['time']} by {e['approved_by']}")
+        return 0
 
     if args.cmd == "resume":
         print(f"resuming job {args.job_id}")

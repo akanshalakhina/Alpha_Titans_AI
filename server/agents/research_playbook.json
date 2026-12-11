@@ -1,0 +1,174 @@
+{
+  "version": 1,
+  "exported": "2026-12-08",
+  "data_read": "2026-12-08",
+  "channels": [
+    "@AustrianBrickFan",
+    "@BRIKLE",
+    "@Brick_Crafts",
+    "@CNBRICK",
+    "@JKBrickworks",
+    "@LevicBricks",
+    "@brickbuilder23"
+  ],
+  "videos_scored": 2565,
+  "hit_definition": "outlier >= 3.0x the channel's normal, same format",
+  "short": {
+    "target_s": 27,
+    "max_s": 60
+  },
+  "rules": [
+    {
+      "id": "short_length",
+      "roles": [
+        "content_strategy",
+        "story",
+        "editing_director",
+        "critic"
+      ],
+      "rule": "A Short should run about 27 seconds and never more than 60.",
+      "evidence": {
+        "hit_shorts_median_s": 27.0,
+        "hit_shorts_measured": 52,
+        "below_normal_shorts_median_s": 54.0,
+        "below_normal_measured": 11
+      },
+      "confidence": "high"
+    },
+    {
+      "id": "short_payoff",
+      "roles": [
+        "content_strategy",
+        "story",
+        "editing_director"
+      ],
+      "rule": "A Short opens on its payoff: the finished model doing something - moving, opening, dispensing, driving, transforming - or, with no moving part, the finished model revealed. Show the payoff within the first 2 seconds, then the fast build, then the payoff again at full speed.",
+      "evidence": {
+        "examples": [
+          {
+            "video_id": "PEdGufZf-HE",
+            "title": "Working Lego Vending Machine #lego",
+            "views": 256479297,
+            "outlier_x": 106.866,
+            "seconds": 21.0
+          },
+          {
+            "video_id": "bxrArb__Qx0",
+            "title": "Working Lego Soda Vending Machine #lego",
+            "views": 206111984,
+            "outlier_x": 25.136,
+            "seconds": 23.0
+          },
+          {
+            "video_id": "Brorh53HHYw",
+            "title": "Working Lego Vending Machine with Safe #lego",
+            "views": 108150155,
+            "outlier_x": 12.875,
+            "seconds": 22.0
+          },
+          {
+            "video_id": "QnDJ0fgAKZE",
+            "title": "Working Lego Vending Machine with Safe #lego",
+            "views": 95830344,
+            "outlier_x": 14.743,
+            "seconds": 22.0
+          },
+          {
+            "video_id": "BKNr8yeG7Vc",
+            "title": "Working Lego Vending Machine with Safe! #lego",
+            "views": 93928856,
+            "outlier_x": 43.688,
+            "seconds": 21.0
+          }
+        ]
+      },
+      "confidence": "high"
+    },
+    {
+      "id": "short_title",
+      "roles": [
+        "title"
+      ],
+      "rule": "A Short's title says plainly what the model DOES ('Working LEGO ...', 'Making a LEGO ... that ...'), in sentence or title case. Never ALL CAPS. Set numbers do not help Shorts.",
+      "evidence": {
+        "does_share_hits": 0.572,
+        "does_share_below": 0.293,
+        "caps_share_hits": 0.08,
+        "caps_share_below": 0.213,
+        "set_number_share_hits": 0.174,
+        "set_number_share_below": 0.257
+      },
+      "confidence": "high"
+    },
+    {
+      "id": "long_form",
+      "roles": [
+        "content_strategy",
+        "story",
+        "title"
+      ],
+      "rule": "A long video shows the complete build, sped up, with a clear final reveal. Its title gives the scale or stakes: the whole set or collection ('All ...'), the piece count, or the time it took.",
+      "evidence": {
+        "hit_long_median_s": 687.0,
+        "below_long_median_s": 496.0,
+        "compilation_share_hits": 0.183,
+        "compilation_share_below": 0.07,
+        "examples": [
+          {
+            "video_id": "g5y1pdPVDx8",
+            "title": "The Ultimate LEGO Machine Returns!",
+            "views": 33753260,
+            "outlier_x": 107.494,
+            "seconds": 140.0
+          },
+          {
+            "video_id": "6xCd55oSgO4",
+            "title": "Jason vs The Ultimate LEGO Machine (LuuMa EV3)",
+            "views": 33071300,
+            "outlier_x": 95.72,
+            "seconds": 143.0
+          },
+          {
+            "video_id": "b5lSQoK_O5k",
+            "title": "50 SETS COMPILATION/COLLECTION OF LEGO CITY GREAT VEHICLES",
+            "views": 30170116,
+            "outlier_x": 815.409,
+            "seconds": 9509.0
+          },
+          {
+            "video_id": "ji7JLWwmZ1g",
+            "title": "It took me 3 years to build... LEGO City Timelapse",
+            "views": 24448466,
+            "outlier_x": 40.714,
+            "seconds": 5694.0
+          },
+          {
+            "video_id": "uDkZPKCtHFY",
+            "title": "Making a LEGO Domino Machine",
+            "views": 21290862,
+            "outlier_x": 76.311,
+            "seconds": 400.0
+          }
+        ]
+      },
+      "confidence": "medium"
+    },
+    {
+      "id": "no_voice",
+      "roles": [
+        "story"
+      ],
+      "rule": "No narration is needed: the top build channels are wordless, with a music bed and few on-screen words.",
+      "evidence": {
+        "note": "from channel descriptions; audio not yet measured"
+      },
+      "confidence": "medium"
+    }
+  ],
+  "not_yet_measured": [
+    "hooks on screen",
+    "thumbnails",
+    "music and sound",
+    "camera and cuts"
+  ]
+}

@@ -34,6 +34,7 @@ import time
 from .artifacts import (Artifact, ClipAnalysisSet, Cost, CreativeCheck,
                         CriticResult, Decision, EditPlan, RenderResult,
                         RevisionRequest, TechnicalCheck, VisualReview)
+from . import playbook as PB
 from .base import Agent, AgentContext
 from .tools import verify_tools as VT
 from .trace import TraceSpan
@@ -81,6 +82,9 @@ class CriticAgent(Agent):
         shots = self._shots(visual)
         if shots is not None:
             creative.append(shots)
+        short = self._short_length(plan, render)
+        if short is not None:
+            creative.append(short)
         weak = self._weak_windows(visual)
 
         blocking = [t for t in technical
@@ -343,6 +347,29 @@ class CriticAgent(Agent):
             confidence=confidence, severity="high",
             routes_to="editing_director",
             measured=bool(profile.get("measured")))], profile
+
+    @staticmethod
+    def _short_length(plan: EditPlan,
+                      render: RenderResult) -> CreativeCheck | None:
+        """A vertical video is a Short; the research playbook caps its
+        length. None when there is no playbook or the video is horizontal.
+        Every second over the cap costs 5 points."""
+        pb = PB.load()
+        w, h = plan.canvas
+        if pb is None or h <= w:
+            return None
+        # the rendered file's own length; the plan's only if unprobed
+        d = float(render.technical.duration or plan.total_duration)
+        over = max(0.0, d - pb.short_max_s)
+        return CreativeCheck(
+            dimension="short_length",
+            score=round(max(0.0, 100.0 - 5.0 * over), 1),
+            evidence=(f"{d:.1f}s long; Shorts that did far better than "
+                      f"normal on the channels studied ran about "
+                      f"{pb.short_target_s:.0f}s, and the limit is "
+                      f"{pb.short_max_s:.0f}s"),
+            confidence=0.8, severity="medium" if over else "low",
+            routes_to="editing_director", measured=True)
 
     @staticmethod
     def _shots(visual: VisualReview | None) -> CreativeCheck | None:

@@ -85,3 +85,6 @@ ALPHA_TITANS_CONTEXT.md
 .claude/
 cloudflared.exe
 *.pdf
+
+# competitor research: database and raw yt-dlp records (research/)
+data/research/

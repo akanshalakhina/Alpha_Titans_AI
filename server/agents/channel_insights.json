@@ -1,0 +1,38 @@
+{
+  "count": 13,
+  "last_day": "2026-12-07",
+  "generated": "2026-12-10",
+  "ideas": [
+    {
+      "idea": "Use these words in titles; the better half of videos share them more than the rest: arm, robot",
+      "roles": [
+        "title",
+        "content_strategy"
+      ],
+      "evidence": "title words of the top 6 vs the other 7 by first-week views"
+    },
+    {
+      "roles": [
+        "distribution"
+      ],
+      "idea": "Spread uploads over more weekdays; there is not enough spread yet to say which day works",
+      "evidence": "every video went out on Monday or Wednesday"
+    },
+    {
+      "idea": "Viewers watch most of a Short: keep Shorts near 27s",
+      "roles": [
+        "story",
+        "content_strategy"
+      ],
+      "evidence": "average view 22.3s across 13 video(s); the research playbook's Shorts run about 27s"
+    },
+    {
+      "idea": "Make more like \"LEGO Chassis Build - Lofi Vibes | Alpha Titans Shorts\": it gets the most likes/comments/shares per view",
+      "roles": [
+        "content_strategy",
+        "story"
+      ],
+      "evidence": "3.6% engagement on 112 views"
+    }
+  ]
+}

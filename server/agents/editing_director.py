@@ -40,6 +40,7 @@ satisfied is recorded as unmet rather than quietly dropped.
 from __future__ import annotations
 
 import math
+import os
 import time
 
 from .artifacts import (Artifact, Caption, ClipAnalysis, ClipAnalysisSet,
@@ -65,6 +66,9 @@ from .trace import TraceSpan
 # How far before the hook moment the opening starts: enough to land on it,
 # not so much that the first second is something else.
 HOOK_LEAD_S = 0.5
+# Longest cut when no earlier production is being matched (see _cut_cap).
+REEL_CUT_CAP = 4.0
+LONG_CUT_CAP = 8.0
 # The stretch around Vision's time for the hook that the shot check looks
 # inside, since that time is only as fine as Vision's frame sampling.
 HOOK_BAND_BEFORE_S = 3.0
@@ -893,14 +897,35 @@ class EditingDirectorAgent(Agent):
 
     @staticmethod
     def _cut_cap(ctx) -> float | None:
-        """The longest cut allowed when matching an earlier production:
-        half again its average cut, never under the pipeline's minimum."""
+        """The longest cut allowed.
+
+        Matching an earlier production: half again its average cut, never
+        under the pipeline's minimum. Otherwise REEL_CUT_CAP (AT_MAX_CUT,
+        default 4s; 0 turns it off). The LEGO Shorts with the most views
+        cut every one to three seconds; with no cap the director chose five
+        12-second shots of one build on 8 Dec, which reads as a clip left
+        running. The time a cap frees is filled with more cuts by the
+        length top-up, so the target length still holds."""
         from . import reference
         from .tools.pipeline_bridge import build_video
         ref = reference.for_job(ctx)
-        if ref is None or not ref.mean_cut_s:
-            return None
-        return round(max(build_video.MIN_SEG, ref.mean_cut_s * 1.5), 1)
+        if ref is not None and ref.mean_cut_s:
+            return round(max(build_video.MIN_SEG, ref.mean_cut_s * 1.5), 1)
+        try:
+            cap = float(os.environ.get("AT_MAX_CUT") or REEL_CUT_CAP)
+        except ValueError:
+            cap = REEL_CUT_CAP
+        # A 3-5 minute YouTube video is not a reel: a cut every 4 seconds
+        # for three minutes is exhausting. Long horizontal videos get room
+        # for a step of the build to play out (AT_MAX_CUT_LONG, default 8s).
+        st = ctx.job.settings
+        if (st.orientation == "horizontal" and (st.target_seconds or 0) >= 120
+                and not os.environ.get("AT_MAX_CUT")):
+            try:
+                cap = float(os.environ.get("AT_MAX_CUT_LONG") or LONG_CUT_CAP)
+            except ValueError:
+                cap = LONG_CUT_CAP
+        return round(max(build_video.MIN_SEG, cap), 1) if cap > 0 else None
 
     @staticmethod
     def _enforce_cut_cap(span, clip_set, segments, cap: float):

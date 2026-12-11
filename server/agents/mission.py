@@ -30,10 +30,16 @@ Generic, for every team once all its built workers have finished:
   outputs_recorded each finished worker recorded an artifact
   not_degraded     no worker's artifact is marked degraded or fell back
 Specific, where the artifact makes a real check possible:
-  footage   clips were found and measured
-  edit      the plan has segments
-  render    the video file exists on this machine
-  quality   the critic recorded a verdict
+  footage_analyst     clips were found and measured
+  video_editor        the plan has segments; the video file exists here
+  production_manager  the critic recorded a verdict
+
+PACKAGE STEPS
+-------------
+A worker that is a package step (footage report, sound effects, branding,
+posting plan...) is not in the trace. Its state is whether the file that
+proves it ran exists for this job (`Worker.output`): done, else waiting
+while the job runs, else not run.
 
 STALE ROWS
 ----------
@@ -165,12 +171,56 @@ def job_status(by_node: dict[str, list[dict]], rows: list[dict],
 
 # ------------------------------------------------------------ worker view
 
+def _dirs(store, job_id: str) -> tuple[Path | None, Path | None]:
+    """This job's build folder and its package folder, from the render the
+    store recorded. (None, None) when nothing was rendered here yet."""
+    a = _art(store, job_id, "RenderResult") if store is not None else None
+    p = (a or {}).get("payload")
+    path = p.get("video_path") if isinstance(p, dict) else None
+    if not path:
+        return None, None
+    build = Path(path).parent
+    import re
+    pkg = re.sub(r"-(long|s\d+)$", "", job_id)
+    return build, (build.parent / pkg if pkg != job_id else None)
+
+
+def _step_output(w: T.Worker, build: Path | None,
+                 pkg: Path | None) -> bool:
+    """Whether the file that proves this package step ran exists."""
+    if not w.output:
+        return False
+    where, _, name = w.output.partition(":")
+    name, _, key = name.partition("#")
+    base = {"item": build, "package": pkg,
+            "repo": Path(__file__).resolve().parent}.get(where)
+    if base is None:
+        return False
+    hits = list(base.glob(name)) if "*" in name else [base / name]
+    hits = [h for h in hits if h.exists()]
+    if not hits:
+        return False
+    if key:
+        try:
+            return bool(json.loads(hits[0].read_text(encoding="utf-8"))
+                        .get(key))
+        except (OSError, ValueError):
+            return False
+    return True
+
+
 def _worker_view(w: T.Worker, rows: list[dict], now: float,
-                 status: str) -> dict:
+                 status: str, dirs: tuple = (None, None)) -> dict:
     base = {"key": w.key, "label": w.label, "does": w.does, "node": w.node,
             "built": w.built, "essential": w.essential}
     if not w.built:
         return {**base, "state": "planned"}
+    if w.step:
+        base["step"] = w.step
+        if _step_output(w, *dirs):
+            return {**base, "state": "done", "outputs": 1}
+        return {**base, "state": "waiting" if status in ("queued", "running")
+                else "not_run"}
     if not rows:
         return {**base, "state": "waiting" if status in ("queued", "running")
                 else "not_run"}
@@ -213,7 +263,7 @@ def _check(name: str, state: str, detail: str) -> dict:
 
 
 def _generic_checks(workers: list[dict], store, job_id: str) -> list[dict]:
-    built = [w for w in workers if w["built"]]
+    built = [w for w in workers if w["built"] and w.get("node")]
     out: list[dict] = []
 
     bad = [w for w in built if w["state"] in ("failed", "not_run",
@@ -264,7 +314,7 @@ def _agent_id(key: str) -> str:
 def _specific_checks(team_id: str, store, job_id: str) -> list[dict]:
     if store is None:
         return []
-    if team_id == "footage":
+    if team_id == "footage_analyst":
         a = _art(store, job_id, "ClipAnalysis")
         clips = (a or {}).get("payload", {}).get("clips") \
             if isinstance((a or {}).get("payload"), dict) else None
@@ -274,29 +324,33 @@ def _specific_checks(team_id: str, store, job_id: str) -> list[dict]:
                      if (c.get("usability") or {}).get("usable", True))
         return [_check("clips_found", "pass" if usable else "fail",
                        f"{len(clips)} clips measured, {usable} usable")]
-    if team_id == "edit":
+    out: list[dict] = []
+    if team_id == "video_editor":
         a = _art(store, job_id, "EditPlan")
         p = (a or {}).get("payload")
         segs = p.get("segments") if isinstance(p, dict) else None
         if not segs:
-            return [_check("plan_has_segments", "fail", "the edit plan "
-                           "has no segments")]
-        return [_check("plan_has_segments", "pass",
-                       f"{len(segs)} segments, "
-                       f"{float(p.get('total_duration') or 0):.1f}s of "
-                       f"{float(p.get('target_seconds') or 0):.0f}s target")]
-    if team_id == "render":
+            out.append(_check("plan_has_segments", "fail", "the edit plan "
+                              "has no segments"))
+        else:
+            out.append(_check(
+                "plan_has_segments", "pass",
+                f"{len(segs)} segments, "
+                f"{float(p.get('total_duration') or 0):.1f}s of "
+                f"{float(p.get('target_seconds') or 0):.0f}s target"))
         a = _art(store, job_id, "RenderResult")
         p = (a or {}).get("payload")
         path = p.get("video_path") if isinstance(p, dict) else None
         if not path:
-            return [_check("video_file_exists", "fail",
-                           "no render result stored")]
-        ok = Path(path).exists()
-        return [_check("video_file_exists", "pass" if ok else "warn",
-                       Path(path).name if ok else
-                       f"{Path(path).name} not found on this machine")]
-    if team_id == "quality":
+            out.append(_check("video_file_exists", "fail",
+                              "no render result stored"))
+        else:
+            ok = Path(path).exists()
+            out.append(_check("video_file_exists", "pass" if ok else "warn",
+                              Path(path).name if ok else
+                              f"{Path(path).name} not found on this machine"))
+        return out
+    if team_id == "production_manager":
         a = _art(store, job_id, "CriticResult")
         p = (a or {}).get("payload")
         if not isinstance(p, dict) or not p.get("verdict"):
@@ -311,7 +365,7 @@ def _specific_checks(team_id: str, store, job_id: str) -> list[dict]:
 
 def _checker_view(team: T.Team, workers: list[dict], store,
                   job_id: str) -> dict:
-    built = [w for w in workers if w["built"]]
+    built = [w for w in workers if w["built"] and w.get("node")]
     base = {"label": team.checker_label}
     if not built:
         return {**base, "state": "planned", "checks": []}
@@ -330,7 +384,7 @@ def _checker_view(team: T.Team, workers: list[dict], store,
 # ------------------------------------------------------------- team view
 
 def _team_state(workers: list[dict], status: str) -> str:
-    built = [w for w in workers if w["built"]]
+    built = [w for w in workers if w["built"] and w.get("node")]
     states = [w["state"] for w in built]
     if not states:
         return "planned"
@@ -351,8 +405,8 @@ def _team_state(workers: list[dict], status: str) -> str:
 
 def _lead_summary(team: T.Team, workers: list[dict], state: str,
                   checker: dict) -> str:
-    built = [w for w in workers if w["built"]]
-    planned = len(workers) - len(built)
+    built = [w for w in workers if w["built"] and w.get("node")]
+    planned = sum(1 for w in workers if not w["built"])
     done = sum(1 for w in built if w["state"] == "done")
     if state == "planned":
         return f"{planned} planned worker(s), none built yet"
@@ -368,6 +422,10 @@ def _lead_summary(team: T.Team, workers: list[dict], state: str,
                "fail": "checker failed"}.get(checker["state"])
     if verdict:
         parts.append(verdict)
+    steps = [w for w in workers if w.get("step")]
+    if steps:
+        parts.append(f"{sum(w['state'] == 'done' for w in steps)} of "
+                     f"{len(steps)} package steps done")
     if planned:
         parts.append(f"{planned} planned")
     return " · ".join(parts)
@@ -425,14 +483,16 @@ def build_snapshot(job_id: str, rows: list[dict], store=None, *,
     team_views: list[dict] = []
     lead_events: list[dict] = []
     now_line: dict | None = None
+    dirs = _dirs(store, job_id)
     for t in T.TEAMS:
         workers = [_worker_view(w, by_node.get(w.node, []) if w.node else [],
-                                now, status) for w in t.workers]
+                                now, status, dirs) for w in t.workers]
         state = _team_state(workers, status)
         checker = _checker_view(t, workers, store, job_id)
         summary = _lead_summary(t, workers, state, checker)
         team_views.append({
             "id": t.id, "label": t.label, "phase": t.phase,
+            "number": t.number,
             "purpose": t.purpose, "state": state,
             "degraded": checker["state"] == "warn",
             "lead": {"label": t.lead_label, "state": state,

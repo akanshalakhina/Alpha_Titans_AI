@@ -490,6 +490,7 @@ class LLMClient:
     # the instance's own value. One client serves a whole production, so
     # the state is per run. The lock is shared and held for microseconds.
     _vision_down: tuple[float, str] | None = None
+    _vision_probing = False
     _vision_lock = threading.Lock()
 
     def __init__(self, transport: Callable[[str, int], LLMReply] | None = None):
@@ -554,13 +555,23 @@ class LLMClient:
                                         "no primary API key configured")
             return LLMReply(text="", error="no API key configured")
         if images:
-            skip = self._vision_skip()
+            skip, probe = self._vision_skip()
             if skip:
                 return (self._via_claude(fb, prompt, max_tokens, images, skip)
                         if fb else LLMReply(text="", error=skip))
-            reply = self._complete_live(prompt, max_tokens, images, retries,
-                                        effort, json_mode)
-            self._vision_observe(reply)
+            # A probe after the cooldown is ONE attempt: a provider still
+            # down answers 503 in a second, and waiting out the full retries
+            # again cost ~2 minutes on every item of a package.
+            try:
+                reply = self._complete_live(prompt, max_tokens, images,
+                                            0 if probe else retries,
+                                            effort, json_mode)
+            except BaseException:
+                if probe:                 # never leave the probe slot taken
+                    with self._vision_lock:
+                        self._vision_probing = False
+                raise
+            self._vision_observe(reply, probe)
         else:
             reply = self._complete_live(prompt, max_tokens, images, retries,
                                         effort, json_mode)
@@ -594,23 +605,32 @@ class LLMClient:
     # for VISION_COOLDOWN_S, then one is allowed to try again. Text calls
     # are never affected.
 
-    def _vision_skip(self) -> str | None:
+    def _vision_skip(self) -> tuple[str | None, bool]:
+        """(why this call is skipped, or None; whether it is the probe).
+
+        After the cooldown exactly one call - the probe - is let through,
+        with a single attempt; the others keep skipping until it answers."""
         with self._vision_lock:
             if self._vision_down is None:
-                return None
+                return None, False
             since, why = self._vision_down
-            if time.monotonic() - since >= _vision_cooldown():
-                self._vision_down = None          # let one call try again
-                return None
+            if (time.monotonic() - since >= _vision_cooldown()
+                    and not self._vision_probing):
+                self._vision_probing = True       # let one call try again
+                return None, True
             return (f"vision skipped: the provider was unavailable earlier "
                     f"in this run ({why}); retrying after "
-                    f"{_vision_cooldown():.0f}s")
+                    f"{_vision_cooldown():.0f}s"), False
 
-    def _vision_observe(self, reply: LLMReply) -> None:
-        if reply.error and _VISION_DOWN.search(reply.error):
-            with self._vision_lock:
+    def _vision_observe(self, reply: LLMReply, probe: bool = False) -> None:
+        with self._vision_lock:
+            if probe:
+                self._vision_probing = False
+            if reply.error and _VISION_DOWN.search(reply.error):
                 self._vision_down = (time.monotonic(),
                                      " ".join(reply.error.split())[:120])
+            elif probe:
+                self._vision_down = None          # the provider is back
 
     def _complete_live(self, prompt: str, max_tokens: int,
                        images: list[str] | None, retries: int | None,

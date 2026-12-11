@@ -1934,27 +1934,30 @@ function packagingSection() {
 
 /* ═══════════════════════════ view: agents ══════════════════════════ */
 
-/* The teams in the order the work moves, each with the agents inside it.
-   Built agents come from the graph; planned ones from /mission/teams and are
-   drawn dashed, never as working. */
+/* The brief's eight agents, numbered as there, each with the graph agents
+   that do its work. Package steps (reports, sound effects, branding, the
+   posting plan) and planned work come from /mission/teams. */
 const STAGES = [
-  ['footage', 'Footage', 'What is in the clips',
-   ['clip_analysis', 'vision'], 'Vision and Research run at the same time.'],
-  ['creative', 'Creative', 'What the video says',
-   ['research', 'content_strategy', 'story'], ''],
-  ['sound', 'Sound', 'How it sounds', ['voiceover', 'music'],
-   'Lyria composes the track the Music agent directs.'],
-  ['edit', 'Edit', 'How it is cut',
-   ['animation', 'transition', 'caption', 'editing_director'],
-   'For every shot, Gemini compares 6 moments and the clearest is used.'],
-  ['render', 'Render', 'Making the file', ['render'],
-   'Cuts, joins, captions, music and loudness, with ffmpeg.'],
-  ['quality', 'Quality', 'Is it good enough?', ['visual_review', 'critic'],
-   'A weak shot or a failed check sends the cut back to Edit, at most twice.'],
-  ['publish', 'Publish', 'Ready to ship', ['thumbnail', 'title', 'publishing'],
-   'Nothing is posted to YouTube; the upload stays a person\'s decision.'],
-  ['learning', 'Learning', 'What to do better next time',
-   ['performance_analysis', 'learning'], ''],
+  ['production_manager', '1 · Executive Production Manager',
+   'Runs the team, checks quality, holds for your approval',
+   ['visual_review', 'critic'],
+   'A weak shot or a failed check sends the cut back to the Video Editor, at most twice.'],
+  ['creative_director', '2 · Creative Director', 'Story, hooks and visual direction',
+   ['research', 'content_strategy', 'story', 'animation'], ''],
+  ['footage_analyst', '3 · Footage Analyst', 'Finds the best moments',
+   ['clip_analysis', 'vision'], 'Writes a timestamped footage report.'],
+  ['video_editor', '4 · Video Editor', 'Cuts, effects, transitions, rendering',
+   ['editing_director', 'transition', 'caption', 'render'],
+   'Colour, time-lapse, speed ramps and zooms are applied in the render.'],
+  ['audio_designer', '5 · Audio Designer', 'Music, sound effects, mixing',
+   ['voiceover', 'music'], 'Clicks, whooshes and a reveal hit, under licence-free music.'],
+  ['branding_designer', '6 · Branding Designer', 'Thumbnails, covers, identity',
+   ['thumbnail'], 'Same intro, end card and corner logo on every upload.'],
+  ['growth_strategist', '7 · Growth Strategist', 'Titles, SEO, hooks, series',
+   ['title'], 'Honest titles: no clickbait.'],
+  ['distribution_analytics', '8 · Distribution & Analytics', 'Formats, calendar, performance',
+   ['publishing', 'performance_analysis', 'learning'],
+   'Nothing is posted by itself; publishing stays a person\'s decision.'],
 ];
 
 async function loadAgentMap() {
@@ -1991,6 +1994,8 @@ function pipelineMap() {
   const teams = (S.teamsMap?.teams || []);
   const planned = id => (teams.find(t => t.id === id)?.workers || [])
     .filter(w => !w.built);
+  const steps = id => (teams.find(t => t.id === id)?.workers || [])
+    .filter(w => w.step);
   const job = S.jobId;
   const verdict = S.status?.verdict;
 
@@ -2031,11 +2036,17 @@ function pipelineMap() {
     row.classList.add(`st-${stage}`);
     row.innerHTML = `<div class="ap-stage-h"><strong>${esc(name)}</strong>
       <span>${esc(purpose)}</span>
-      <em>${nodes.length} built${planned(id).length ? ` · ${planned(id).length} planned` : ''}</em></div>`;
+      <em>${nodes.length + steps(id).length} built${planned(id).length ? ` · ${planned(id).length} planned` : ''}</em></div>`;
     const agents = el('div', 'ap-agents');
     nodes.forEach((n, k) => {
       if (k) agents.append(el('span', 'ap-arrow', '→'));
       agents.append(agentChip(n));
+    });
+    steps(id).forEach(w => {
+      const c = el('span', 'ap-agent st-idle', `<span class="ap-dot"></span>
+        <span class="ap-name">${esc(w.label)}</span><span class="ap-kind">step</span>`);
+      c.title = w.does || '';
+      agents.append(c);
     });
     planned(id).forEach(w => {
       const c = el('span', 'ap-agent planned', `<span class="ap-dot"></span>
@@ -2045,9 +2056,9 @@ function pipelineMap() {
     });
     row.append(agents);
     if (note) row.append(el('p', 'ap-note', esc(note)));
-    if (id === 'quality') row.append(el('p', 'ap-note ap-loop-note',
-      '↺ weak shot → back to Edit, re-cut from another moment'));
-    if (id === 'learning') {
+    if (id === 'production_manager') row.append(el('p', 'ap-note ap-loop-note',
+      '↺ weak shot → back to the Video Editor, re-cut from another moment'));
+    if (id === 'distribution_analytics') {
       const d = S.dataMap;
       const sum = d?.report?.summary;
       const lessons = (d?.lessons || []);
@@ -2061,13 +2072,13 @@ function pipelineMap() {
           : 'not run yet'}</span>`;
       row.append(feed);
       row.append(el('p', 'ap-note ap-loop-note',
-        '↺ approved lessons → Creative and Edit plan the next video with them'));
+        '↺ channel insights → the Creative Director plans the next video with them'));
     }
     map.append(row);
   });
 
   const recut = el('div', 'ap-rail r-recut');
-  recut.style.gridRow = '4 / 7';
+  recut.style.gridRow = '1 / 5';
   recut.innerHTML = '<span>re-cut · max 2</span>';
   const learn = el('div', 'ap-rail r-learn');
   learn.style.gridRow = '2 / 9';
@@ -2104,9 +2115,10 @@ function viewAgents() {
       <p class="sx-kicker">The roster</p>
       <h2>Your AI production team</h2>
       <p class="sx-hero-lede">${h
-        ? `${h.agent_count} agents in 8 teams make every video, a quality team
-           can send it back, and a learning loop carries lessons from the
-           channel's numbers into the next one.`
+        ? `Eight agents, as in the brief: a Production Manager and seven
+           specialists (${h.agent_count} AI agents plus package steps inside
+           them). The manager's quality check can send a cut back, and the
+           channel's numbers flow back into the next creative brief.`
         : ''}</p>
     </div>`;
   f.append(hero);

@@ -54,6 +54,7 @@ import time
 from .artifacts import (TITLE_MAX_CHARS, Artifact, ContentStrategy, Cost,
                         Decision, EditPlan, JobSettings, ResearchReport,
                         Story, Title)
+from . import playbook as PB
 from .base import Agent, AgentContext
 from .trace import TraceSpan
 
@@ -302,6 +303,8 @@ class TitleAgent(Agent):
         r_ok = bool(research is not None and research.live
                     and not research.insufficient_signal)
 
+        vertical = (plan.canvas[1] > plan.canvas[0]) if plan is not None             else None
+        advice = PB.section("title", vertical=vertical)
         vocab = _vocab(self._about(domain, strategy, story, beats))
         rvocab = _vocab(self._research_texts(research)) if r_ok else {}
 
@@ -310,7 +313,8 @@ class TitleAgent(Agent):
             operator, self._strategy_digest(strategy),
             self._story_digest(story, beats),
             self._research_digest(research) if r_ok else None,
-            sorted(in_cut) if in_cut is not None else None, TITLE_MAX_CHARS)
+            sorted(in_cut) if in_cut is not None else None, TITLE_MAX_CHARS,
+            advice or None)
         cached = ctx.store.get_by_inputs(ctx.job.job_id, "Title",
                                          inputs_hash, Title)
         if cached is not None:
@@ -337,7 +341,8 @@ class TitleAgent(Agent):
                 why=(ldesc.get("why_disabled") or "no model configured"))
 
         prompt = self._build_prompt(domain, strategy, story, beats,
-                                    research if r_ok else None)
+                                    research if r_ok else None,
+                                    advice=advice)
         span.tool("llm.complete_json", purpose="title",
                   prompt_chars=len(prompt))
         # 700 was enough for a model that answers straight away, and far too
@@ -580,7 +585,7 @@ class TitleAgent(Agent):
     # ------------------------------------------------------------ prompt
 
     def _build_prompt(self, domain: str, strategy, story, beats,
-                      research) -> str:
+                      research, advice: str = "") -> str:
         rows = ["WHAT THIS VIDEO IS"]
         if domain:
             rows.append(f"  footage   {domain} (the operator's own words)")
@@ -611,6 +616,10 @@ class TitleAgent(Agent):
             for t in research.trends[:4]:
                 r.append(f"  trend     {t.label}")
             rtext = "\n".join(r) + "\n"
+        if advice:
+            # how titles of hit videos read - style only; the word rules
+            # below still decide what may appear
+            rtext += "\n" + advice
         return PROMPT.format(about=about, research=rtext,
                              max_chars=TITLE_MAX_CHARS, max_words=MAX_WORDS,
                              hype=", ".join(sorted(HYPE)[:8]) + ", ...")

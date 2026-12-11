@@ -26,7 +26,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 RAW_TABLES = ("raw_fetch_runs", "raw_channels", "raw_videos",
               "raw_video_metrics", "raw_transcripts", "raw_comments",
@@ -45,36 +45,44 @@ CREATE TABLE IF NOT EXISTS raw_fetch_runs (
   run_id TEXT PRIMARY KEY, started_at REAL, ended_at REAL, tool TEXT,
   tool_version TEXT, target TEXT, ok INTEGER, error TEXT);
 CREATE TABLE IF NOT EXISTS raw_channels (
-  run_id TEXT NOT NULL REFERENCES raw_fetch_runs(run_id),
+  run_id TEXT NOT NULL REFERENCES raw_fetch_runs(run_id)
+  DEFERRABLE INITIALLY DEFERRED,
   channel_id TEXT NOT NULL, handle TEXT, title TEXT, country TEXT,
   subscribers_text TEXT, subscribers INTEGER, total_views INTEGER,
   video_count INTEGER, description TEXT, fetched_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS raw_videos (
-  run_id TEXT NOT NULL REFERENCES raw_fetch_runs(run_id),
+  run_id TEXT NOT NULL REFERENCES raw_fetch_runs(run_id)
+  DEFERRABLE INITIALLY DEFERRED,
   video_id TEXT NOT NULL, channel_id TEXT NOT NULL, title TEXT,
   description TEXT, tags_json TEXT, duration_s REAL, is_short INTEGER,
   published_at TEXT, chapters_json TEXT, info_json_path TEXT,
-  fetched_at REAL NOT NULL);
+  fetched_at REAL NOT NULL, tab TEXT, list_position INTEGER);
 CREATE TABLE IF NOT EXISTS raw_video_metrics (
-  run_id TEXT NOT NULL REFERENCES raw_fetch_runs(run_id),
+  run_id TEXT NOT NULL REFERENCES raw_fetch_runs(run_id)
+  DEFERRABLE INITIALLY DEFERRED,
   video_id TEXT NOT NULL, views INTEGER, likes INTEGER, comments INTEGER,
-  fetched_at REAL NOT NULL);
+  fetched_at REAL NOT NULL, source TEXT CHECK (source IN
+  ('listing','video')));
 CREATE TABLE IF NOT EXISTS raw_transcripts (
-  run_id TEXT NOT NULL REFERENCES raw_fetch_runs(run_id),
+  run_id TEXT NOT NULL REFERENCES raw_fetch_runs(run_id)
+  DEFERRABLE INITIALLY DEFERRED,
   video_id TEXT NOT NULL, source TEXT CHECK (source IN
   ('manual','auto','whisper')), language TEXT, segments_json TEXT,
   fetched_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS raw_comments (
-  run_id TEXT NOT NULL REFERENCES raw_fetch_runs(run_id),
+  run_id TEXT NOT NULL REFERENCES raw_fetch_runs(run_id)
+  DEFERRABLE INITIALLY DEFERRED,
   video_id TEXT NOT NULL, comment_id TEXT NOT NULL, author_hash TEXT,
   text TEXT, likes INTEGER, reply_count INTEGER, published_at TEXT,
   fetched_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS raw_thumbnails (
-  run_id TEXT NOT NULL REFERENCES raw_fetch_runs(run_id),
+  run_id TEXT NOT NULL REFERENCES raw_fetch_runs(run_id)
+  DEFERRABLE INITIALLY DEFERRED,
   video_id TEXT NOT NULL, url TEXT, path TEXT, width INTEGER,
   height INTEGER, sha256 TEXT, fetched_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS raw_media (
-  run_id TEXT NOT NULL REFERENCES raw_fetch_runs(run_id),
+  run_id TEXT NOT NULL REFERENCES raw_fetch_runs(run_id)
+  DEFERRABLE INITIALLY DEFERRED,
   video_id TEXT NOT NULL, path TEXT, resolution TEXT, duration_s REAL,
   sha256 TEXT, fetched_at REAL NOT NULL, delete_after REAL);
 
@@ -84,7 +92,7 @@ CREATE INDEX IF NOT EXISTS ix_raw_metrics ON raw_video_metrics(video_id);
 -- ------------------------------------------------------------- measured
 CREATE TABLE IF NOT EXISTS measured_performance (
   video_id TEXT PRIMARY KEY, channel_id TEXT, format TEXT CHECK (format IN
-  ('short','long')), window_days INTEGER, views INTEGER, outlier_x REAL,
+  ('short','long')), window_videos INTEGER, views INTEGER, outlier_x REAL,
   breakout INTEGER, views_per_day REAL, rank_in_channel INTEGER,
   computed_at REAL);
 CREATE TABLE IF NOT EXISTS measured_visual (
@@ -150,6 +158,28 @@ def _append_only_triggers() -> str:
     return "\n".join(out)
 
 
+# Columns added after version 1. Raw keeps its rows: the columns are added
+# empty. Derived tables are simply rebuilt.
+_V2_COLUMNS = (("raw_videos", "tab", "TEXT"),
+               ("raw_videos", "list_position", "INTEGER"),
+               ("raw_video_metrics", "source", "TEXT"))
+
+
+def _migrate(db) -> None:
+    row = db.execute("SELECT value FROM meta WHERE key='schema_version'"
+                     ).fetchone()
+    if row is None or int(row[0]) >= SCHEMA_VERSION:
+        return
+    for table, col, kind in _V2_COLUMNS:
+        have = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+        if col not in have:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
+    db.execute("DROP TABLE IF EXISTS measured_performance")
+    db.executescript(SCHEMA)
+    db.execute("UPDATE meta SET value=? WHERE key='schema_version'",
+               (str(SCHEMA_VERSION),))
+
+
 def connect(path: str | Path) -> sqlite3.Connection:
     """Open (or create) the research database with every table in place."""
     if str(path) != ":memory:":
@@ -157,6 +187,10 @@ def connect(path: str | Path) -> sqlite3.Connection:
     db = sqlite3.connect(str(path))
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
+    has_meta = db.execute("SELECT 1 FROM sqlite_master WHERE name='meta'"
+                          ).fetchone()
+    if has_meta:
+        _migrate(db)
     db.executescript(SCHEMA)
     db.executescript(_append_only_triggers())
     db.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)",

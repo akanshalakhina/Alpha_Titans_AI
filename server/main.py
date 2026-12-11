@@ -700,6 +700,16 @@ except Exception:                       # noqa: BLE001 - optional component
     pass
 
 
+# Start the build VM from the web (server/vm_trigger.py). Off unless
+# AT_VM_TRIGGER=on, which only the always-on web server sets.
+try:
+    import vm_trigger as _vm_trigger
+    if _vm_trigger.enabled():
+        app.include_router(_vm_trigger.router())
+except Exception:                       # noqa: BLE001 - optional component
+    pass
+
+
 # Cloud orchestration (server/cloud/, docs/cloud/). Inert unless
 # AT_CLOUD_ENABLED=1: with it off this mounts no route, starts no thread and
 # opens no database, and every route above behaves exactly as before. A

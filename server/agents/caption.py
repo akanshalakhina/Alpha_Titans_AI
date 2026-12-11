@@ -197,7 +197,7 @@ def _engine_caption() -> dict:
     m = re.search(r"size = (\d+) if ch > cw else (\d+)", src)
     out["size"] = ({"vertical": int(m.group(1)),
                     "horizontal": int(m.group(2))} if m else {})
-    m = re.search(r"size, y, ([\d.]+), max\(dur - ([\d.]+)", src)
+    m = re.search(r"a, b = ([\d.]+), max\(dur - ([\d.]+)", src)
     out["margins"] = [float(m.group(1)), float(m.group(2))] if m else []
     out["positions"] = (["bottom_center"]
                         if "x=(w-text_w)/2" in src and out["y"] else [])

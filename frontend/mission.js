@@ -90,7 +90,7 @@ function renderChief(s) {
   $("#mcChief").replaceChildren(
     dot(s.chief.state === "running" ? "working" : (s.status === "done" ? "done" : "waiting")),
     h("div", {},
-      h("h2", {}, "Chief"),
+      h("h2", {}, s.chief.label || "Executive Production Manager"),
       h("p", {}, s.chief.does)),
     h("div", { class: "mc-now", "aria-live": "polite" },
       now ? [h("b", {}, `${now.team_label} › ${now.worker}`), " — ", now.text]
@@ -122,17 +122,26 @@ function sv(tag, attrs, ...kids) {
 }
 
 const CW = 168, CH = 128, GX = 34, X0 = 10, ROWS = [34, 236];
+// The brief's eight agents. Top row makes the video; the bottom row is the
+// Production Manager's quality check, then growth, distribution and the data
+// that feeds the next creative brief.
 const PLACE = {                           // [column, row]
-  insight: [0, 0], footage: [1, 0], creative: [2, 0], sound: [3, 0], edit: [4, 0],
-  data: [0, 1], learning: [1, 1], publish: [2, 1], quality: [3, 1], render: [4, 1],
+  footage_analyst: [0, 0], creative_director: [1, 0], video_editor: [2, 0],
+  audio_designer: [3, 0], branding_designer: [4, 0],
+  data: [0, 1], distribution_analytics: [2, 1], growth_strategist: [3, 1],
+  production_manager: [4, 1],
 };
 const GATE = {
-  creative: "A person approves the story before cutting (planned)",
-  quality: "A person approves the final cut (planned)",
-  publish: "The manager approves going public",
+  production_manager: "You approve every video before it ships",
+  distribution_analytics: "Publishing waits for your approval",
 };
-const LETTER = { insight: "A", footage: "B", creative: "C", sound: "D", edit: "E",
-                 render: "F", quality: "G", publish: "H", learning: "I", data: "J" };
+const LETTER = { production_manager: "1", creative_director: "2",
+                 footage_analyst: "3", video_editor: "4", audio_designer: "5",
+                 branding_designer: "6", growth_strategist: "7",
+                 distribution_analytics: "8", data: "D" };
+// card titles must fit 168px; the full name is in the room below
+const SHORT = { production_manager: "Production Mgr",
+                distribution_analytics: "Distribution" };
 const xy = (id) => { const [c, r] = PLACE[id]; return [X0 + c * (CW + GX), ROWS[r]]; };
 
 function dataCard() {
@@ -188,10 +197,10 @@ function card(t) {
     sv("rect", { class: "mc-card-stripe", x: x + 1, y: y + 1, width: CW - 2, height: 4, rx: 2 }),
     sv("rect", { class: "mc-card-letter-bg", x: x + 10, y: y + 14, width: 22, height: 20, rx: 5 }),
     sv("text", { class: "mc-card-letter", x: x + 21, y: y + 28, "text-anchor": "middle" }, LETTER[t.id] || ""),
-    sv("text", { class: "mc-card-title", x: x + 40, y: y + 29 }, t.label),
+    sv("text", { class: "mc-card-title", x: x + 40, y: y + 29 }, SHORT[t.id] || t.label),
     sv("text", { class: "mc-card-ph", x: x + 10, y: y + 52 }, (t.phase || "").slice(0, 30)),
     sv("text", { class: "mc-card-chip", x: x + 10, y: y + 74 },
-      `${built}/${t.workers.length} agents${t.id === "quality" ? " · revise ≤ 2" : ""}`),
+      `${built}/${t.workers.length} agents${t.id === "production_manager" ? " · revise ≤ 2" : ""}`),
   );
   t.workers.forEach((w, i) => g.append(sv("circle", {
     class: `mc-card-dot s-${w.state}`, cx: x + 15 + i * 15, cy: y + 92, r: 4.5,
@@ -224,16 +233,16 @@ function renderFlow(s) {
     fwd.push(...arrow("mc-flow", `M${colX(c) + CW + 2},${R1} H${colX(c + 1) - 4}`));
   }
   const edX = colX(4) + CW / 2;
-  fwd.push(...arrow("mc-flow", `M${edX},${ROWS[0] + CH + 2} V${ROWS[1] - 4}`, "cut", edX + 8, ROWS[0] + CH + 40, "start"));
-  for (let c = 4; c > 1; c--) {
+  fwd.push(...arrow("mc-flow", `M${edX},${ROWS[0] + CH + 2} V${ROWS[1] - 4}`, "QC", edX + 8, ROWS[0] + CH + 40, "start"));
+  for (let c = 4; c > 2; c--) {
     fwd.push(...arrow("mc-flow", `M${colX(c) - 2},${R2} H${colX(c - 1) + CW + 4}`));
   }
   const back = [
-    ...arrow("mc-fb", `M${colX(3) + CW - 30},${ROWS[1] - 2} L${colX(4) + 30},${ROWS[0] + CH + 4}`,
-      "revise ≤ 2", colX(3) + CW + 10, ROWS[1] - 30, "middle"),
-    ...arrow("mc-fb", `M${colX(1) + CW - 30},${ROWS[1] - 2} L${colX(2) + 30},${ROWS[0] + CH + 4}`,
-      "lessons", colX(1) + CW + 10, ROWS[1] - 30, "middle"),
-    ...arrow("mc-data", `M${colX(0) + CW + 2},${R2} H${colX(1) - 4}`, "day-7", colX(0) + CW + 17, R2 - 8),
+    ...arrow("mc-fb", `M${colX(4) + 30},${ROWS[1] - 2} L${colX(2) + CW - 30},${ROWS[0] + CH + 4}`,
+      "revise ≤ 2", colX(3) + CW / 2, ROWS[1] - 30, "middle"),
+    ...arrow("mc-fb", `M${colX(2) + 30},${ROWS[1] - 2} L${colX(1) + CW - 30},${ROWS[0] + CH + 4}`,
+      "insights", colX(1) + CW + 10, ROWS[1] - 30, "middle"),
+    ...arrow("mc-data", `M${colX(0) + CW + 2},${R2} H${colX(2) - 4}`, "channel data", colX(0) + CW + 17, R2 - 8, "start"),
   ];
   const svg = sv("svg", {
     class: "mc-map", viewBox: "0 0 996 376", role: "group",
@@ -245,7 +254,7 @@ function renderFlow(s) {
         markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse",
       }, sv("path", { d: "M0,0 L10,5 L0,10 z", class: `mc-head-${k}` })))),
     sv("text", { class: "mc-map-row", x: X0, y: 20 }, "MAKE THE VIDEO"),
-    sv("text", { class: "mc-map-row", x: X0, y: ROWS[1] - 14 }, "CHECK, SHIP AND LEARN"),
+    sv("text", { class: "mc-map-row", x: X0, y: ROWS[1] - 14 }, "CHECK, GROW, SHIP AND LEARN"),
     ...fwd, ...back, ...teams.map(card));
   $("#mcFlow").replaceChildren(
     h("div", { class: "mc-map-wrap" }, svg),

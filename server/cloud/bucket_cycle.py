@@ -14,11 +14,17 @@ filed by shooting day:
 A cron job on the VM runs this module (through Claude Code, see
 `deploy/vm/claude_cycle.sh`). Each pass takes the OLDEST shooting day that
 has no finished video yet, copies its clips to the VM, runs the existing
-agent pipeline on them (`python -m agents.runner run`), and writes the
-result next to the footage:
+agent pipeline on them as a PACKAGE (`python -m agents.runner package`:
+one long video and `AT_PACKAGE_SHORTS` Shorts, default 3), and writes the
+results next to the footage:
 
-    .../P63_Alpha_Titans/finished/2026/07/16/p63-20260716.mp4
-                                             p63-20260716_thumb.jpg
+    .../P63_Alpha_Titans/finished/2026/07/16/p63-20260716-long.mp4
+                                             p63-20260716-long_branded.mp4
+                                             p63-20260716-long_thumb.jpg
+                                             p63-20260716-long_youtube.txt
+                                             p63-20260716-long_footage_report.md
+                                             p63-20260716-s1.mp4  ... s3
+                                             p63-20260716_package.json
                                              DONE.json   <- written LAST
 
 WHAT "DONE" MEANS
@@ -60,7 +66,9 @@ BUCKET = os.environ.get("AT_BUCKET_ROOT",
 WORK_ROOT = Path(os.environ.get("AT_WORK_ROOT", "/opt/alpha_titans"))
 MAX_ATTEMPTS = 2
 STALE_S = 6 * 3600
-RUN_TIMEOUT_S = int(os.environ.get("AT_CYCLE_TIMEOUT_S", 3 * 3600))
+RUN_TIMEOUT_S = int(os.environ.get("AT_CYCLE_TIMEOUT_S", 5 * 3600))
+# Shorts per shooting day, besides the long video (agents/package.py).
+SHORTS = int(os.environ.get("AT_PACKAGE_SHORTS", 3))
 VIDEO_EXT = {".mov", ".mp4", ".m4v", ".mkv", ".webm", ".avi"}
 
 # clean/YYYY/MM/DD/<file> - the guide's layout, and nothing else
@@ -181,6 +189,22 @@ def _save_attempts(a: dict) -> None:
 
 # ------------------------------------------------------------- one day
 
+def _refresh_insights(log) -> None:
+    """The brief's feedback loop: before each day is built, re-read the
+    channel's numbers from BigQuery so the agents plan with the latest
+    lessons. Never blocks a build: no access or no network keeps the last
+    file (AT_CHANNEL_REFRESH=off skips it)."""
+    if os.environ.get("AT_CHANNEL_REFRESH", "on").lower() in ("off", "0", "no"):
+        return
+    try:
+        from agents import channel_report
+        channel_report.write_report(WORK_ROOT / "reports")
+        log("channel numbers refreshed for the agents")
+    except Exception as e:                     # noqa: BLE001
+        log(f"channel numbers not refreshed ({type(e).__name__}); "
+            "the agents use the last ones")
+
+
 def build_day(day: str, log=print) -> dict:
     """Copy, build, deliver one shooting day. Returns the record written."""
     job = job_id_for(day)
@@ -191,36 +215,54 @@ def build_day(day: str, log=print) -> dict:
 
     run_log = WORK_ROOT / "logs" / f"{job}.log"
     run_log.parent.mkdir(parents=True, exist_ok=True)
-    log(f"[{job}] building (log: {run_log})")
+    log(f"[{job}] building a package: 1 long + {SHORTS} Short(s) "
+        f"(log: {run_log})")
     began = time.monotonic()
+    _refresh_insights(log)
     server = Path(__file__).resolve().parents[1]
     with run_log.open("a", encoding="utf-8") as fh:
         rc = subprocess.run(
-            [sys.executable, "-m", "agents.runner", "run", "--src", str(src),
-             "--job-id", job], cwd=server, stdout=fh,
-            stderr=subprocess.STDOUT, timeout=RUN_TIMEOUT_S).returncode
+            [sys.executable, "-m", "agents.runner", "package", "--src",
+             str(src), "--job-id", job, "--shorts", str(SHORTS)],
+            cwd=server, stdout=fh, stderr=subprocess.STDOUT,
+            timeout=RUN_TIMEOUT_S).returncode
 
+    from agents.package import PACKAGE_FILE
     from agents.runner import job_paths
-    from .run_one import _deliverables
-    _src, build = job_paths(job)
-    out = _deliverables(job, build)
+    _src, pkg_dir = job_paths(job)
+    try:
+        pkg = json.loads((pkg_dir / PACKAGE_FILE).read_text("utf-8"))
+    except (OSError, ValueError):
+        pkg = {"items": []}
+    made = [i for i in pkg.get("items", []) if i.get("video")]
     record = {"job_id": job, "day": day, "exit_code": rc,
-              "verdict": out.get("verdict"), "score": out.get("score"),
-              "attempts": out.get("attempts"),
+              "items": [{k: i.get(k) for k in ("job_id", "kind", "status",
+                                               "verdict", "score", "error")}
+                        for i in pkg.get("items", [])],
               "minutes": round((time.monotonic() - began) / 60, 1),
               "finished_at": datetime.now(timezone.utc).isoformat(),
               "files": []}
-    if not out.get("video_path"):
+    if not made:
         raise RuntimeError(f"[{job}] no video was produced (exit {rc}); "
                            f"see {run_log}")
 
     dest = f"{BUCKET}/finished/{day_path(day)}/"
-    names = [(out["video_path"], f"{job}.mp4")]
-    if out.get("thumbnail_path"):
-        names.append((out["thumbnail_path"], f"{job}_thumb.jpg"))
-    sheet = build / "youtube.txt"
-    if sheet.exists():
-        names.append((str(sheet), f"{job}_youtube.txt"))
+    names = []
+    for it in made:
+        name = it["job_id"]
+        names.append((it["video"], f"{name}.mp4"))
+        for key, suffix in (("branded", "_branded.mp4"),
+                            ("thumbnail", "_thumb.jpg"),
+                            ("sheet", "_youtube.txt"),
+                            ("growth", "_growth.json"),
+                            ("report", "_footage_report.md"),
+                            ("brief", "_creative_brief.md")):
+            if it.get(key) and Path(it[key]).exists():
+                names.append((it[key], name + suffix))
+    names.append((str(pkg_dir / PACKAGE_FILE), f"{job}_package.json"))
+    plan = pkg_dir / "posting_plan.md"
+    if plan.exists():
+        names.append((str(plan), f"{job}_posting_plan.md"))
     work = WORK_ROOT / "work" / job          # where the guide says Sachi looks
     work.mkdir(parents=True, exist_ok=True)
     for path, name in names:
@@ -228,7 +270,7 @@ def build_day(day: str, log=print) -> dict:
         _gs("cp", path, dest + name)
         record["files"].append(name)
     _put_json(record, dest + "DONE.json")            # LAST: the day is closed
-    log(f"[{job}] done: {record['verdict']} {record['score']} -> {dest}")
+    log(f"[{job}] done: {len(made)} video(s) -> {dest}")
     return record
 
 

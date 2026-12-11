@@ -106,6 +106,7 @@ def compile_render_spec(job_id: str, build_dir: str, src_dir: str,
                 index=s.index, clip_id=s.clip_id, start=s.start, end=s.end,
                 duration=s.duration, caption=s.caption,
                 orientation=s.orientation, cache_key=s.cache_key(),
+                reason=s.reason or "",
                 overlays=by_segment.get(s.index, []),
             )
             for s in plan.segments
@@ -195,16 +196,30 @@ def project_manifest(spec: RenderSpec) -> dict:
                             else s.orientation),
             "slowmo": False,
             "mean_ydif": 0.0,
-            "reason": "from the typed EditPlan",
+            "reason": s.reason or "from the typed EditPlan",
             "index": s.index,
             "caption": s.caption,
         }
         for s in spec.segments
     ]
     m["_projected_from"] = "EditPlan"      # so nobody mistakes this for truth
+    # the Video Editor's finish: a measured grade on every shot and, in a
+    # long video, a time-lapse on a few middle shots (same slot length)
+    from . import look_tools as _look
+    try:
+        m["_finish"] = _look.finish(
+            m, long_form=spec.canvas_orientation == "horizontal")
+    except Exception as exc:                                # noqa: BLE001
+        m["_finish"] = {"error": f"{type(exc).__name__}: {exc}"}
+    if any(s.get("index") == _look.GLIMPSE_INDEX for s in m["segments"]):
+        # the glimpse is re-cut every render: it follows the current reveal
+        (build_dir / "parts" / f"p{_look.GLIMPSE_INDEX:02d}.mp4").unlink(
+            missing_ok=True)
     build_video.save(str(build_dir), m)
 
-    caps = [s.caption for s in spec.segments]
+    # one caption per manifest segment, in order: stage_cut zips them by
+    # position, and the finish may have put the opening glimpse first
+    caps = [s.get("caption") or "" for s in m["segments"]]
     (build_dir / "captions.json").write_text(json.dumps(caps, indent=2))
 
     # Graphics, beside the captions and in the same semantic shape: an
@@ -408,6 +423,18 @@ def run_music(job_id: str, spec: RenderSpec, on_line=None,
                 code_plan["ai_attempt"] = plan    # why the AI track is absent
             plan = code_plan
         if track is not None:
+            # brick clicks, whooshes at the joins and a reveal hit, mixed
+            # into the score so the protected stages still fit and level it
+            from . import sfx_tools as _sfx
+            try:
+                src = Path(read_manifest(str(spec.build_dir)).get("src") or "")
+            except Exception:                               # noqa: BLE001
+                src = None
+            track, sfx_plan = _sfx.apply(
+                Path(track), spec.segments, spec.xfade_duration,
+                src if src and str(src) not in ("", ".") else None,
+                on_line=emit)
+            plan = {**plan, "sfx": sfx_plan}
             settings["music_source"] = "upload"
             settings["music_file"] = str(track)
 

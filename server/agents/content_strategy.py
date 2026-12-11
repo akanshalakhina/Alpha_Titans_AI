@@ -52,6 +52,7 @@ from .artifacts import (Artifact, ClipAnalysisSet, ClipPriority,
                         ResearchReport, VisionAnalysis)
 from .base import Agent, AgentContext
 from . import learning as _LN
+from . import playbook as PB
 from .tools.untrusted import fenced
 from .trace import TraceSpan
 
@@ -266,12 +267,14 @@ class ContentStrategyAgent(Agent):
         does not understand and citing ids that were never real. Each section
         is rendered deliberately, and each says plainly when it is missing.
         """
+        vertical = clip_set.orientation == "vertical"
         return PROMPT.format(
             subject=(domain if domain else
                      "not stated by the operator - infer it from the material "
                      "below, and say so in `limitations`"),
             brief=self._brief_section(brief),
-            learned=learned,
+            learned=learned + PB.section("content_strategy",
+                                         vertical=vertical),
             vision=self._vision_section(vision, clip_set),
             research=self._research_section(research),
             names=", ".join(names) or "(none)")

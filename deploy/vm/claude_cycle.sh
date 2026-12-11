@@ -21,6 +21,8 @@ mkdir -p "$LOGS"
 # Keys and settings live outside the repo (see vm.env.example).
 if [ -f "$ROOT/vm.env" ]; then set -a; . "$ROOT/vm.env"; set +a; fi
 export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:$PATH"
+# The agents' Python packages live in a venv (no sudo on the VM).
+[ -x "$ROOT/.venv/bin/python3" ] && export PATH="$ROOT/.venv/bin:$PATH"
 export AT_WORK_ROOT="$ROOT"
 cd "$APP/server" || exit 1
 

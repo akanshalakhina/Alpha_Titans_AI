@@ -22,8 +22,10 @@ treatments and nothing else:
               the fitted foreground centred over it
 
 plus a `drawtext` caption whose position and size follow the canvas
-orientation. There is NO zoompan anywhere in this project: no Ken Burns, no
-pan, no zoom, no parallax, no motion graphics of any kind.
+orientation. Movement is not this agent's either: the finishing step
+(`tools/look_tools.finish`) adds a slow push-in on the final reveal and a
+steady close-up now and then, decided from the cut, and there is still no
+pan, Ken Burns, parallax or motion graphics.
 
 So this agent does not direct movement, because directing movement the
 renderer cannot perform would be direction in name only - the same failure the
@@ -117,7 +119,9 @@ WHAT THIS RENDERER CAN ACTUALLY DO
   made for you by whether the clip's orientation matches the output:
 {capabilities}
 
-  It has NO zoom, NO pan, NO Ken Burns, NO parallax and NO motion graphics.
+  Movement is NOT yours: the renderer itself adds a slow push-in on the
+  final reveal and a steady close-up now and then. You direct NO zoom, NO
+  pan, NO Ken Burns, NO parallax and NO motion graphics.
   Do not ask for movement. If you think a beat needs it, say so in
   `unsupported_requests` and it will be recorded as a gap rather than
   promised.
@@ -721,8 +725,8 @@ class AnimationAgent(Agent):
                   + ", ".join(c.split(":")[0]
                               for c in p.engine_capabilities),
             why=("read from pipeline/build_video.py::fit_filter rather than "
-                 "assumed - there is no zoom, pan or motion of any kind in "
-                 "this renderer, so none is directed"),
+                 "assumed - the only movement (reveal push-in, close-ups) "
+                 "is placed by the finishing step, so none is directed here"),
             decided_by="measurement", confidence=1.0))
 
         if p.directions:

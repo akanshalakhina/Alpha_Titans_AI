@@ -86,6 +86,10 @@ ROOT_FOR_MOOD: dict[str, int] = {
 # An energy arc that RISES deserves to start below its tempo and arrive at
 # it; one that falls, the reverse. The engine renders a single BPM, so the
 # lever here is which end of the band to sit at.
+# Mean distance from a cut to the nearest beat above which the tempo search
+# is widened. Past about 40-60 ms a hit stops sounding "on" the cut.
+MAX_BEAT_ERROR_S = 0.04
+
 _ARC_PULL = {"low": -0.5, "building": -0.25, "steady": 0.0,
              "high": 0.3, "peak": 0.5, "falling": -0.3}
 
@@ -177,6 +181,17 @@ def compose(music: Music, job_id: str, out_path: str | Path,
 
     try:
         bpm, err = eng.best_bpm(marks or [1.0], plan["bpm_lo"], plan["bpm_hi"])
+        if err > MAX_BEAT_ERROR_S and marks:
+            # The narrowed band could not put the beats on the cuts (found
+            # by laying several scores under one cut, 10 Dec: 0.14s off on a
+            # 54s video, which sounds late). Search the whole tempo band the
+            # agent's feel allows before accepting a score that drifts.
+            lo, hi = TEMPO_BANDS.get(music.tempo_feel or "moderate",
+                                     TEMPO_BANDS["moderate"])
+            bpm2, err2 = eng.best_bpm(marks, lo, hi)
+            if err2 < err:
+                plan["widened_from"] = [plan["bpm_lo"], plan["bpm_hi"]]
+                bpm, err = bpm2, err2
         plan["bpm"] = round(bpm, 1)
         plan["beat_error_s"] = round(err, 3)
         if on_line:

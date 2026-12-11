@@ -31,6 +31,7 @@ import time
 
 from .artifacts import (Artifact, ClipAnalysisSet, Cost, Decision,
                         content_hash)
+from . import playbook as PB
 from .base import Agent, AgentContext
 from .tools import analysis_tools as AT
 from .tools import measure_cache as MC
@@ -151,9 +152,24 @@ class ClipAnalysisAgent(Agent):
         orientation = manifest.get("orientation") or "horizontal"
         canvas = AT.canvas_for(orientation, settings.resolution)
 
+        target = settings.target_seconds or manifest.get("target")
+        pb = PB.load()
+        if (not settings.target_seconds and orientation == "vertical"
+                and pb is not None):
+            # A Short: the research playbook's length, unless the operator
+            # asked for one. See agents/playbook.py.
+            target = pb.short_target_s
+            decisions.append(Decision(
+                what="Video length",
+                chose=f"{target:.0f}s (a vertical Short)",
+                why=(f"no length was asked for; on the {len(pb.channels)} "
+                     f"top LEGO build channels studied (read "
+                     f"{pb.data_read}), Shorts that did far better than "
+                     f"normal ran about this long, and none of ours should "
+                     f"pass {pb.short_max_s:.0f}s"),
+                decided_by="policy", confidence=0.8))
         clip_set = AT.manifest_to_clip_set(
-            manifest, job.src_dir,
-            target_seconds=settings.target_seconds or manifest.get("target"))
+            manifest, job.src_dir, target_seconds=target)
         clip_set = clip_set.model_copy(update={"canvas": canvas})
 
         span.tool("probe.ffprobe_json", clips=len(clip_set.clips))
