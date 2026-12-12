@@ -44,12 +44,30 @@ def _workers():
 
 # ------------------------------------------------------------ the shape
 
-def test_there_are_nine_teams_with_three_or_four_workers_each():
-    assert len(T.TEAMS) == 9
+PDF_AGENTS = ["Executive Production Manager", "Creative Director",
+              "Footage Analyst", "Video Editor", "Audio Designer",
+              "Branding Designer", "Growth Strategist",
+              "Distribution & Analytics Manager"]
+
+
+def test_the_eight_agents_of_the_brief_numbered_as_there():
+    assert [t.label for t in T.TEAMS] == PDF_AGENTS
+    assert [t.number for t in T.TEAMS] == list(range(1, 9))
     for t in T.TEAMS:
-        assert 3 <= len(t.workers) <= 4, (
-            f"{t.id} has {len(t.workers)} workers; a team is a lead with "
-            f"three or four agents under it")
+        assert any(w.node for w in t.workers), (
+            f"{t.label} has no graph agent: its state could never be traced")
+
+
+def test_every_package_step_names_a_real_function_and_an_output():
+    import importlib
+    for w in _workers():
+        if not w.step:
+            continue
+        assert w.node is None and w.output, w.key
+        mod, _, fn = w.step.rpartition(".")
+        m = importlib.import_module(f"agents.{mod}")
+        assert callable(getattr(m, fn, None)), f"{w.step} does not exist"
+        assert w.output.split(":")[0] in ("item", "package", "repo")
 
 
 def test_ids_keys_and_nodes_are_unique():
@@ -67,9 +85,9 @@ def test_a_planned_worker_has_no_node_and_no_agent():
                 f"{w.key} is planned but names a node or agent")
 
 
-def test_a_built_worker_names_both_a_node_and_an_agent():
+def test_a_graph_worker_names_both_a_node_and_an_agent():
     for w in _workers():
-        if w.built:
+        if w.node:
             assert w.agent_id, f"{w.key} is built but has no agent id"
 
 
@@ -105,15 +123,10 @@ def test_the_essential_workers_are_the_four_the_run_cannot_lose():
     assert ess == {"clip_analysis", "editing_director", "render", "critic"}
 
 
-def test_teams_are_ordered_by_when_they_first_start_in_the_graph():
-    first = []
-    for t in T.TEAMS:
-        built = [GRAPH_ORDER.index(w.node) for w in t.built_workers]
-        if built:
-            first.append(min(built))
-    assert first == sorted(first), (
-        "the screen reads left to right in the order things happen, so a "
-        "team that starts later cannot sit before one that starts earlier")
+def test_every_graph_node_is_one_the_graph_order_knows():
+    for w in _workers():
+        if w.node:
+            assert w.node in GRAPH_ORDER, w.node
 
 
 # ------------------------------------------------------------ the lookups
@@ -130,8 +143,9 @@ def test_lookups_round_trip():
 def test_hierarchy_counts_match_the_workers():
     h = T.hierarchy()
     built = sum(1 for w in _workers() if w.built)
-    assert h["counts"]["teams"] == 9
-    assert h["counts"]["built_workers"] == built == len(agent_registry())
+    assert h["counts"]["teams"] == 8
+    assert h["counts"]["built_workers"] == built
+    assert h["counts"]["graph_workers"] == len(agent_registry())
     assert h["counts"]["planned_workers"] == len(_workers()) - built
     for t in h["teams"]:
         assert t["lead"]["label"].endswith("Lead")

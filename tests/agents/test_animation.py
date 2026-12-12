@@ -130,15 +130,18 @@ def test_the_capabilities_are_read_from_the_real_fit_filter():
     assert any(c.startswith("caption:") for c in caps)
 
 
-def test_the_renderer_really_has_no_motion_capability():
-    """The whole design rests on this: there is no zoom/pan anywhere."""
+def test_the_only_motion_is_placed_by_the_finish_step_not_this_agent():
+    """zoompan exists, but only behind seg["zoom"], which look_tools.finish
+    sets from the cut. Nothing the Animation agent returns can reach it."""
     import inspect
 
+    from agents.tools import look_tools
     from agents.tools.pipeline_bridge import build_video
 
-    whole = inspect.getsource(build_video)
-    assert "zoompan" not in whole, \
-        "the renderer grew motion - Animation should now be able to direct it"
+    src = inspect.getsource(build_video.fit_filter)
+    assert "zoompan" in src and 'seg.get("zoom")' in src
+    assert "pan" not in "".join(c for c in _capabilities())
+    assert '"zoom"' in inspect.getsource(look_tools.finish)
 
 
 def test_capabilities_reach_the_artifact_and_are_not_model_output(anim_ctx,

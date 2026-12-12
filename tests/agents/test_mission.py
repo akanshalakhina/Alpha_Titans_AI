@@ -93,14 +93,46 @@ def test_a_job_with_no_trace_is_queued_and_nothing_is_working(tracer):
     assert s["now"] is None and s["feed"] == []
     for t in s["teams"]:
         for w in t["workers"]:
-            assert w["state"] == ("waiting" if w["built"] else "planned")
+            if w.get("step"):        # a file-backed step may already exist
+                assert w["state"] in ("waiting", "done")
+            else:
+                assert w["state"] == ("waiting" if w["built"] else "planned")
 
 
-def test_a_team_of_only_planned_workers_is_planned_not_waiting(tracer):
+def test_the_eight_agents_of_the_brief_in_its_order(tracer):
     s = snap(tracer)
-    assert team(s, "insight")["state"] == "planned"
-    assert team(s, "insight")["checker"]["state"] == "planned"
-    assert "none built yet" in team(s, "insight")["lead"]["summary"]
+    assert [t["number"] for t in s["teams"]] == list(range(1, 9))
+    assert [t["label"] for t in s["teams"]][:3] == [
+        "Executive Production Manager", "Creative Director",
+        "Footage Analyst"]
+
+
+def test_a_planned_worker_stays_planned_and_is_counted(tracer):
+    s = snap(tracer)
+    w = worker(s, "distribution_analytics", "auto_publish")
+    assert w["state"] == "planned" and "doing" not in w
+
+
+def test_a_package_step_is_done_only_when_its_file_exists(tracer, tmp_path):
+    build = tmp_path / "pkg-long"
+    build.mkdir()
+    (build / "out.mp4").write_bytes(b"x")
+    store = FakeStore(RenderResult={"payload": {
+        "video_path": str(build / "out.mp4")}})
+    s = snap(tracer, store)
+    assert worker(s, "footage_analyst", "footage_report")["state"] == "waiting"
+    (build / "footage_report.md").write_text("r")
+    s = snap(tracer, store)
+    assert worker(s, "footage_analyst", "footage_report")["state"] == "done"
+    # a package-level file lives beside the items: pkg-long -> pkg
+    from agents import teams as T
+    plan = next(w for t in T.TEAMS for w in t.workers
+                if w.key == "posting_plan")
+    b2, pkg = mission._dirs(store, "pkg-long")
+    assert pkg == tmp_path / "pkg" and not mission._step_output(plan, b2, pkg)
+    pkg.mkdir()
+    (pkg / "posting_plan.md").write_text("p")
+    assert mission._step_output(plan, b2, pkg)
 
 
 # ----------------------------------------------------------- working now
@@ -111,14 +143,14 @@ def test_a_running_row_is_working_and_says_what_it_is_doing(tracer):
          tools=[("select.candidate_windows", {"clip": "01.MOV"})])
     s = snap(tracer, producing=True)
 
-    w = worker(s, "footage", "vision")
+    w = worker(s, "footage_analyst", "vision")
     assert w["state"] == "working"
     assert w["doing"].startswith("tool: select.candidate_windows")
     assert "clip=01.MOV" in w["doing"]
-    assert team(s, "footage")["state"] == "working"
+    assert team(s, "footage_analyst")["state"] == "working"
     assert s["status"] == "running"
-    assert s["now"]["worker"] == "Vision"
-    assert s["now"]["team"] == "footage"
+    assert s["now"]["worker"] == "Watch footage"
+    assert s["now"]["team"] == "footage_analyst"
 
 
 def test_a_planned_worker_is_never_shown_as_working(tracer):
@@ -135,31 +167,31 @@ def test_two_agents_can_work_at_once(tracer):
     seed(tracer, "vision", status="running")
     seed(tracer, "research", status="running")
     s = snap(tracer, producing=True)
-    assert worker(s, "footage", "vision")["state"] == "working"
-    assert worker(s, "creative", "research")["state"] == "working"
+    assert worker(s, "footage_analyst", "vision")["state"] == "working"
+    assert worker(s, "creative_director", "research")["state"] == "working"
 
 
 def test_a_working_agent_with_only_a_note_shows_the_note(tracer):
     seed(tracer, "story", status="running", notes=["drafting six beats"])
     s = snap(tracer, producing=True)
-    assert worker(s, "creative", "story")["doing"] == "drafting six beats"
+    assert worker(s, "creative_director", "story")["doing"] == "drafting six beats"
 
 
 def test_a_working_agent_with_nothing_yet_says_it_is_starting(tracer):
     seed(tracer, "story", status="running")
-    assert worker(snap(tracer, producing=True), "creative",
+    assert worker(snap(tracer, producing=True), "creative_director",
                   "story")["doing"] == "starting"
 
 
 # ----------------------------------------------------------- done, failed
 
 def test_finished_workers_make_a_finished_team_with_a_lead_summary(tracer):
-    seed(tracer, "animation")
+    seed(tracer, "render")
     seed(tracer, "transition")
     seed(tracer, "caption")
     seed(tracer, "editing_director")
     s = snap(tracer, producing=True)
-    t = team(s, "edit")
+    t = team(s, "video_editor")
     assert t["state"] == "done"
     assert t["lead"]["summary"].startswith("4 of 4 workers done")
 
@@ -167,9 +199,9 @@ def test_finished_workers_make_a_finished_team_with_a_lead_summary(tracer):
 def test_an_essential_failure_fails_the_team_and_the_job(tracer):
     seed(tracer, "clip_analysis", status="error")
     s = snap(tracer)
-    assert team(s, "footage")["state"] == "failed"
+    assert team(s, "footage_analyst")["state"] == "failed"
     assert s["status"] == "failed"
-    assert worker(s, "footage", "clip_analysis")["error"].startswith("boom")
+    assert worker(s, "footage_analyst", "clip_analysis")["error"].startswith("boom")
 
 
 def test_an_optional_failure_is_not_a_failed_team(tracer):
@@ -177,14 +209,14 @@ def test_an_optional_failure_is_not_a_failed_team(tracer):
     seed(tracer, "clip_analysis")
     seed(tracer, "vision", status="error")
     s = snap(tracer, producing=True)
-    assert worker(s, "footage", "vision")["state"] == "failed"
-    assert team(s, "footage")["state"] != "failed"
+    assert worker(s, "footage_analyst", "vision")["state"] == "failed"
+    assert team(s, "footage_analyst")["state"] != "failed"
 
 
 def test_a_retried_node_reports_its_retries(tracer):
     seed(tracer, "story", status="error")
     seed(tracer, "story")
-    w = worker(snap(tracer, producing=True), "creative", "story")
+    w = worker(snap(tracer, producing=True), "creative_director", "story")
     assert w["state"] == "done" and w["tries"] == 2 and w["rounds"] == 1
 
 
@@ -192,7 +224,7 @@ def test_the_revise_loop_counts_rounds(tracer):
     seed(tracer, "editing_director", attempt=1)
     seed(tracer, "editing_director", attempt=2)
     s = snap(tracer, producing=True)
-    assert worker(s, "edit", "editing_director")["rounds"] == 2
+    assert worker(s, "video_editor", "editing_director")["rounds"] == 2
     assert s["totals"]["rounds"] == 2
 
 
@@ -202,8 +234,8 @@ def test_a_row_killed_mid_node_is_interrupted_not_working(tracer):
     long_ago = time.time() - 10 * 3600
     seed(tracer, "render", status="running", started=long_ago)
     s = snap(tracer)                      # nobody here is running this job
-    assert worker(s, "render", "render")["state"] == "interrupted"
-    assert team(s, "render")["state"] == "interrupted"
+    assert worker(s, "video_editor", "render")["state"] == "interrupted"
+    assert team(s, "video_editor")["state"] == "interrupted"
     assert s["status"] == "stopped"
 
 
@@ -219,7 +251,7 @@ def test_a_slow_but_live_node_is_still_working(tracer):
     it stale."""
     seed(tracer, "render", status="running", started=time.time() - 20 * 60)
     s = snap(tracer)
-    assert worker(s, "render", "render")["state"] == "working"
+    assert worker(s, "video_editor", "render")["state"] == "working"
     assert s["status"] == "running"
 
 
@@ -228,7 +260,7 @@ def test_a_job_that_ended_marks_the_unrun_workers_as_not_run(tracer):
     seed(tracer, "learning")
     s = snap(tracer)
     assert s["status"] == "done"
-    assert worker(s, "publish", "title")["state"] == "not_run"
+    assert worker(s, "growth_strategist", "title")["state"] == "not_run"
 
 
 # ---------------------------------------------------------------- checker
@@ -236,7 +268,7 @@ def test_a_job_that_ended_marks_the_unrun_workers_as_not_run(tracer):
 def test_a_checker_is_pending_until_the_team_has_finished(tracer):
     seed(tracer, "clip_analysis")
     seed(tracer, "vision", status="running")
-    c = team(snap(tracer, producing=True), "footage")["checker"]
+    c = team(snap(tracer, producing=True), "footage_analyst")["checker"]
     assert c["state"] == "pending" and c["checks"] == []
 
 
@@ -245,7 +277,7 @@ def test_a_checker_passes_clean_work(tracer):
     seed(tracer, "vision")
     store = FakeStore(ClipAnalysis={"payload": {"clips": [
         {"usability": {"usable": True}}, {"usability": {"usable": True}}]}})
-    c = team(snap(tracer, store, producing=True), "footage")["checker"]
+    c = team(snap(tracer, store, producing=True), "footage_analyst")["checker"]
     assert c["state"] == "pass", c
     assert any(k["name"] == "clips_found" and "2 clips" in k["detail"]
                for k in c["checks"])
@@ -257,11 +289,11 @@ def test_a_fallback_is_a_warning_never_a_pass(tracer):
     store = FakeStore(ClipAnalysis={"payload": {"clips": [
         {"usability": {"usable": True}}]}})
     s = snap(tracer, store, producing=True)
-    c = team(s, "footage")["checker"]
+    c = team(s, "footage_analyst")["checker"]
     assert c["state"] == "warn"
     nd = next(k for k in c["checks"] if k["name"] == "not_degraded")
-    assert "Vision used a fallback" in nd["detail"]
-    assert team(s, "footage")["degraded"] is True
+    assert "Watch footage used a fallback" in nd["detail"]
+    assert team(s, "footage_analyst")["degraded"] is True
 
 
 def test_a_degraded_artifact_is_a_warning(tracer):
@@ -270,9 +302,9 @@ def test_a_degraded_artifact_is_a_warning(tracer):
     store = FakeStore(
         ClipAnalysis={"payload": {"clips": [{}]}, "degraded": False},
         VisionAnalysis={"payload": {}, "degraded": True})
-    c = team(snap(tracer, store, producing=True), "footage")["checker"]
+    c = team(snap(tracer, store, producing=True), "footage_analyst")["checker"]
     assert c["state"] == "warn"
-    assert any("Vision is marked degraded" in k["detail"]
+    assert any("Watch footage is marked degraded" in k["detail"]
                for k in c["checks"] if k["name"] == "not_degraded")
 
 
@@ -280,14 +312,15 @@ def test_a_checker_fails_when_no_clips_were_found(tracer):
     seed(tracer, "clip_analysis")
     seed(tracer, "vision")
     store = FakeStore(ClipAnalysis={"payload": {"clips": []}})
-    c = team(snap(tracer, store, producing=True), "footage")["checker"]
+    c = team(snap(tracer, store, producing=True), "footage_analyst")["checker"]
     assert c["state"] == "fail"
 
 
 def test_a_checker_fails_when_the_artifact_is_missing(tracer):
     seed(tracer, "clip_analysis")
     seed(tracer, "vision")
-    c = team(snap(tracer, FakeStore(), producing=True), "footage")["checker"]
+    c = team(snap(tracer, FakeStore(), producing=True),
+             "footage_analyst")["checker"]
     assert c["state"] == "fail"
     assert any(k["name"] == "clips_found" and k["state"] == "fail"
                for k in c["checks"])
@@ -297,21 +330,26 @@ def test_a_worker_that_recorded_no_artifact_fails_the_check(tracer):
     seed(tracer, "story", outputs=())
     seed(tracer, "content_strategy")
     seed(tracer, "research")
-    c = team(snap(tracer, producing=True), "creative")["checker"]
+    seed(tracer, "animation")
+    c = team(snap(tracer, producing=True), "creative_director")["checker"]
     assert c["state"] == "fail"
     assert any(k["name"] == "outputs_recorded" and "Story" in k["detail"]
                for k in c["checks"])
 
 
 def test_the_render_check_looks_for_the_video_on_disk(tracer, tmp_path):
-    seed(tracer, "render")
+    for node in ("editing_director", "transition", "caption", "render"):
+        seed(tracer, node)
     real = tmp_path / "out.mp4"
     real.write_bytes(b"x")
-    ok = FakeStore(RenderResult={"payload": {"video_path": str(real)}})
+    plan = {"payload": {"segments": [{}], "total_duration": 30,
+                        "target_seconds": 30}}
+    ok = FakeStore(RenderResult={"payload": {"video_path": str(real)}},
+                   EditPlan=plan)
     gone = FakeStore(RenderResult={"payload": {
-        "video_path": str(tmp_path / "missing.mp4")}})
-    c1 = team(snap(tracer, ok, producing=True), "render")["checker"]
-    c2 = team(snap(tracer, gone, producing=True), "render")["checker"]
+        "video_path": str(tmp_path / "missing.mp4")}}, EditPlan=plan)
+    c1 = team(snap(tracer, ok, producing=True), "video_editor")["checker"]
+    c2 = team(snap(tracer, gone, producing=True), "video_editor")["checker"]
     assert c1["state"] == "pass"
     assert c2["state"] == "warn"
     assert "not found on this machine" in c2["checks"][-1]["detail"]
@@ -325,9 +363,9 @@ def test_the_quality_check_reads_the_critics_verdict(tracer):
     revise = FakeStore(CriticResult={"payload": {
         "verdict": "REVISE", "overall_score": 52.0}})
     assert team(snap(tracer, passed, producing=True),
-                "quality")["checker"]["state"] == "pass"
+                "production_manager")["checker"]["state"] == "pass"
     assert team(snap(tracer, revise, producing=True),
-                "quality")["checker"]["state"] == "warn"
+                "production_manager")["checker"]["state"] == "warn"
 
 
 # ------------------------------------------------------------------- feed
@@ -348,14 +386,14 @@ def test_the_feed_is_in_time_order_and_carries_real_tool_calls(tracer):
 
 
 def test_a_finished_team_adds_a_lead_line_to_the_feed(tracer):
-    seed(tracer, "animation")
+    seed(tracer, "render")
     seed(tracer, "transition")
     seed(tracer, "caption")
     seed(tracer, "editing_director")
     feed = snap(tracer, producing=True)["feed"]
     lead = [e for e in feed if e["kind"] == "lead"]
-    assert lead and lead[0]["worker"] == "Edit Lead"
-    assert "Edit complete" in lead[0]["text"]
+    assert lead and lead[0]["worker"] == "Video Editor Lead"
+    assert "Video Editor complete" in lead[0]["text"]
 
 
 def test_a_failure_appears_in_the_feed_as_an_error(tracer):
@@ -369,7 +407,7 @@ def test_an_unknown_node_does_not_break_the_snapshot(tracer):
     seed(tracer, "clip_analysis")
     s = snap(tracer, producing=True)
     assert any(e["team"] == "other" for e in s["feed"])
-    assert worker(s, "footage", "clip_analysis")["state"] == "done"
+    assert worker(s, "footage_analyst", "clip_analysis")["state"] == "done"
 
 
 def test_the_feed_is_capped(tracer):
@@ -422,8 +460,8 @@ def app(tmp_path, monkeypatch):
 def test_api_teams_describes_the_hierarchy(app):
     from fastapi.testclient import TestClient
     d = TestClient(app).get("/api/v2/mission/teams").json()
-    assert d["counts"]["teams"] == 9
-    assert d["chief"]["label"] == "Chief"
+    assert d["counts"]["teams"] == 8
+    assert d["chief"]["label"] == "Executive Production Manager"
 
 
 def test_api_lists_runs_with_their_status(app):
@@ -439,7 +477,7 @@ def test_api_snapshot_for_a_job(app):
     assert r.status_code == 200
     s = r.json()
     assert s["job_id"] == JOB and s["status"] == "done"
-    assert len(s["teams"]) == 9
+    assert len(s["teams"]) == 8
 
 
 def test_api_refuses_a_job_that_is_not_an_agent_job(app):

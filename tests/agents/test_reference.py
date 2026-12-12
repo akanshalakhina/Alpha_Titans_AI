@@ -219,12 +219,28 @@ def test_no_cut_runs_much_longer_than_the_reference_cuts(director_ctx,
         [s.duration for s in art.payload.segments]
 
 
-def test_without_a_reference_cuts_are_not_capped(director_ctx, tracer_span):
+def _plan_of_long_cuts(director_ctx, tracer_span):
     import test_editing_director as t_ed
     from conftest import llm_returning_plan
     ctx, clip_set = director_ctx
     ctx.llm = llm_returning_plan(
         [{"clip_id": "02_lively.mp4", "target_seconds": 5.5, "reason": "a"},
          {"clip_id": "01_calm.mp4", "target_seconds": 5.5, "reason": "b"}])
-    art = t_ed.run(ctx, clip_set, tracer_span)
+    return t_ed.run(ctx, clip_set, tracer_span)
+
+
+def test_without_a_reference_the_reel_cap_applies(director_ctx, tracer_span,
+                                                  monkeypatch):
+    """No earlier video to match: cuts still stop at REEL_CUT_CAP, because
+    the LEGO Shorts with the most views cut every one to three seconds."""
+    from agents.editing_director import REEL_CUT_CAP
+    monkeypatch.delenv("AT_MAX_CUT", raising=False)
+    art = _plan_of_long_cuts(director_ctx, tracer_span)
+    assert max(s.duration for s in art.payload.segments) <= REEL_CUT_CAP + 0.01
+
+
+def test_the_reel_cap_can_be_switched_off(director_ctx, tracer_span,
+                                          monkeypatch):
+    monkeypatch.setenv("AT_MAX_CUT", "0")
+    art = _plan_of_long_cuts(director_ctx, tracer_span)
     assert max(s.duration for s in art.payload.segments) > 4.3

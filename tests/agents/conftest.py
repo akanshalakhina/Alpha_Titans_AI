@@ -72,6 +72,13 @@ def _no_ambient_model():
             if v is not None:
                 os.environ[k] = v
 
+@pytest.fixture(autouse=True)
+def _no_channel_insights(monkeypatch):
+    """Prompts in tests must not change with the real channel's numbers.
+    A test that wants them sets AT_CHANNEL_INSIGHTS itself."""
+    monkeypatch.setenv("AT_CHANNEL_INSIGHTS", "off")
+
+
 from agents.artifacts import (ClipAnalysis, ClipAnalysisSet, ClipMotion,  # noqa: E402
                               ClipTechnical, ClipUsability)
 from agents.render_pool import MediaPool  # noqa: E402

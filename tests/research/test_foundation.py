@@ -52,8 +52,9 @@ def seed(db, videos=(("v1", "UC_a", 0, 600.0), ("v2", "UC_b", 1, 25.0),
         db.execute("INSERT INTO raw_videos (run_id, video_id, channel_id, "
                    "duration_s, is_short, fetched_at) VALUES "
                    "('r1', ?, ?, ?, ?, 1)", (vid, ch, dur, short))
-        db.execute("INSERT INTO raw_video_metrics VALUES "
-                   "('r1', ?, 1000, 10, 1, 1)", (vid,))
+        db.execute("INSERT INTO raw_video_metrics (run_id, video_id, views,"
+                   " likes, comments, fetched_at, source) VALUES "
+                   "('r1', ?, 1000, 10, 1, 1, 'video')", (vid,))
     db.commit()
 
 
@@ -94,8 +95,8 @@ def test_raw_is_append_only(db, sql):
 
 def test_a_second_snapshot_is_a_new_row(db):
     seed(db)
-    db.execute("INSERT INTO raw_video_metrics VALUES "
-               "('r1', 'v1', 2500, 20, 2, 2)")
+    db.execute("INSERT INTO raw_video_metrics (run_id, video_id, views, "
+               "fetched_at) VALUES ('r1', 'v1', 2500, 2)")
     rows = db.execute("SELECT views FROM raw_video_metrics WHERE "
                       "video_id='v1' ORDER BY fetched_at").fetchall()
     assert [r[0] for r in rows] == [1000, 2500]
@@ -188,8 +189,8 @@ def test_raw_checker_catches_broken_rows(db):
     seed(db, videos=(("v1", "UC_a", 1, 900.0),))
     db.execute("INSERT INTO raw_videos (run_id, video_id, channel_id, "
                "is_short, fetched_at) VALUES ('r1', 'v9', 'UC_x', 0, 1)")
-    db.execute("INSERT INTO raw_video_metrics VALUES "
-               "('r1', 'nobody', -1, 0, 0, 1)")
+    db.execute("INSERT INTO raw_video_metrics (run_id, video_id, views, "
+               "fetched_at) VALUES ('r1', 'nobody', -1, 1)")
     assert failed(C.raw(db)) == {"shorts_plausible", "channels_known",
                                  "metrics_linked", "metrics_sane"}
 

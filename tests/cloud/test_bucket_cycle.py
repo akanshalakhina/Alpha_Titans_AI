@@ -94,27 +94,36 @@ def fake(tmp_path, monkeypatch):
     build = tmp_path / "build"
     build.mkdir()
     video = build / "final.mp4"
+    short = build / "short.mp4"
     thumb = build / "thumb.jpg"
 
     def fake_run(cmd, **kw):
-        assert cmd[1:4] == ["-m", "agents.runner", "run"]
+        assert cmd[1:4] == ["-m", "agents.runner", "package"]
+        assert cmd[cmd.index("--shorts") + 1] == str(B.SHORTS)
+        items = []
         if fake.produce:
             video.write_bytes(b"video")
             thumb.write_bytes(b"jpg")
+            short.write_bytes(b"short")
+            items = [{"job_id": "p63-20260716-long", "kind": "long",
+                      "status": "done", "verdict": "PASS", "score": 81.0,
+                      "video": str(video), "thumbnail": str(thumb)},
+                     {"job_id": "p63-20260716-s1", "kind": "short",
+                      "status": "done", "verdict": "PASS", "score": 77.0,
+                      "video": str(short)},
+                     {"job_id": "p63-20260716-s2", "kind": "short",
+                      "status": "failed", "error": "boom"}]
+        (build / "package.json").write_text(json.dumps({"items": items}))
 
         class R:
             returncode = 0 if fake.produce else 1
         return R()
     fake.produce = True
     monkeypatch.setattr(B.subprocess, "run", fake_run)
+    monkeypatch.setattr(B, "_refresh_insights", lambda log: None)
 
     import agents.runner as runner
-    from cloud import run_one
     monkeypatch.setattr(runner, "job_paths", lambda j, *a: (tmp_path, build))
-    monkeypatch.setattr(run_one, "_deliverables", lambda j, b: {
-        "video_path": str(video) if video.exists() else None,
-        "thumbnail_path": str(thumb) if thumb.exists() else None,
-        "verdict": "PASS", "score": 81.0, "attempts": 1})
     fake.bucket, fake.calls = bucket, calls
     return fake
 
@@ -122,10 +131,15 @@ def fake(tmp_path, monkeypatch):
 def test_a_pass_builds_the_day_and_closes_it_last(fake, capsys):
     assert B.main([]) == 0
     dest = f"{ROOT}/finished/2026/07/16/"
-    assert dest + "p63-20260716.mp4" in fake.bucket
-    assert dest + "p63-20260716_thumb.jpg" in fake.bucket
+    assert dest + "p63-20260716-long.mp4" in fake.bucket
+    assert dest + "p63-20260716-long_thumb.jpg" in fake.bucket
+    assert dest + "p63-20260716-s1.mp4" in fake.bucket
+    assert dest + "p63-20260716_package.json" in fake.bucket
+    assert not any("-s2" in k for k in fake.bucket), "a failed Short has no file"
     done = json.loads(fake.bucket[dest + "DONE.json"])
-    assert done["verdict"] == "PASS" and done["score"] == 81.0
+    by = {i["job_id"]: i for i in done["items"]}
+    assert by["p63-20260716-long"]["verdict"] == "PASS"
+    assert by["p63-20260716-s2"]["status"] == "failed"
     uploads = [c[2] for c in fake.calls
                if c[0] == "cp" and not c[1].startswith("gs://")]
     assert uploads[-1].endswith("DONE.json"), "the day was closed early"

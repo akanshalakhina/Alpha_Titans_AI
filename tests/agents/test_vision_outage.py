@@ -76,3 +76,29 @@ def test_a_bad_request_does_not_trip_it(client):
 def test_each_production_starts_with_vision_assumed_up(client):
     client.complete("look", 100, images=["img"], retries=0)
     assert L.LLMClient()._vision_down is None
+
+
+def test_the_call_after_the_cooldown_is_one_quick_try(client, monkeypatch):
+    # On the VM every item of a package came after the cooldown, and each
+    # one waited out the full retries again (~2 min) to learn the provider
+    # was still down. The probe is a single attempt.
+    monkeypatch.setattr(L, "_retry_after", lambda exc, attempt: 0.0)
+    client.complete("look", 100, images=["img"], retries=3)
+    assert client.calls == [True] * 4               # the first call retries
+    monkeypatch.setenv("AT_VISION_COOLDOWN_S", "0")
+    probe = client.complete("look", 100, images=["img"], retries=3)
+    assert probe.error and "503" in probe.error
+    assert client.calls == [True] * 5, "the probe retried"
+    assert client._vision_down is not None, "a failed probe re-trips it"
+
+
+def test_while_the_probe_is_out_other_vision_calls_still_skip(client,
+                                                               monkeypatch):
+    client.complete("look", 100, images=["img"], retries=0)
+    monkeypatch.setenv("AT_VISION_COOLDOWN_S", "0")
+    skip, probe = client._vision_skip()
+    assert skip is None and probe
+    other, other_probe = client._vision_skip()
+    assert other and other.startswith("vision skipped") and not other_probe
+    client._vision_observe(L.LLMReply(text='{"ok": true}'), probe=True)
+    assert client._vision_down is None and not client._vision_probing
