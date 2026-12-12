@@ -67,6 +67,12 @@ def production_env(monkeypatch):
     monkeypatch.setenv("AT_VISUAL_REVIEW", "1")
     monkeypatch.delenv("AT_MUSIC_PROVIDER", raising=False)
     monkeypatch.delenv("AT_SEARCH_API_KEY", raising=False)
+    # The tape was recorded before the 4s cut cap and the music library
+    # existed; with them on, the same replies make a different (passing)
+    # cut, so the replay would no longer check the run that was recorded.
+    # Re-recording (AT_RECORD_CASSETTE=1) lets these go back to defaults.
+    monkeypatch.setenv("AT_MAX_CUT", "0")
+    monkeypatch.setenv("AT_MUSIC_LIBRARY", "off")
 
 
 def _job(root: Path, lively_clip, calm_clip, job_id: str):

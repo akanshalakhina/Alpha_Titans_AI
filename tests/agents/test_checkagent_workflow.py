@@ -120,11 +120,15 @@ def runs(tmp_path_factory, lively_clip, calm_clip):
             replay = Replay(Cassette.load(R.CASSETTE))
             job = R._job(root, lively_clip, calm_clip, R.JOB_ID)
             pool = MediaPool(max_workers=2, name="wf-replay")
-            try:
-                final = run_job(job, llm=replay.client(), pool=pool,
-                                root=root)
-            finally:
-                pool.close()
+            # the switches the tape was recorded under (see production_env)
+            with pytest.MonkeyPatch.context() as tape:
+                tape.setenv("AT_MAX_CUT", "0")
+                tape.setenv("AT_MUSIC_LIBRARY", "off")
+                try:
+                    final = run_job(job, llm=replay.client(), pool=pool,
+                                    root=root)
+                finally:
+                    pool.close()
             out["replayed"] = Run("replayed", job, final, replay)
 
         # a model that answers nothing usable: every agent takes its own
