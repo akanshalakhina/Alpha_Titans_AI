@@ -261,3 +261,38 @@ def test_the_long_cap_can_be_changed(monkeypatch, tmp_path):
     assert _revisions_given(monkeypatch, tmp_path, "long") == 2
     monkeypatch.setenv("AT_LONG_MAX_REVISIONS", "junk")
     assert _revisions_given(monkeypatch, tmp_path, "long") == 1
+
+
+def test_an_escalated_item_reports_the_attempt_it_shipped(monkeypatch,
+                                                          tmp_path):
+    """16 Jul: attempt 1 (56.0) shipped, the package said 52.0 (attempt 3)."""
+    import agents.compat as C
+    import agents.store as S
+
+    class A:
+        def __init__(self, aid, payload):
+            self.artifact_id, self.payload = aid, payload
+
+    class V:
+        def __init__(self, score, path):
+            self.verdict, self.overall_score = "ESCALATE", score
+            self.video_path = path
+
+    video = tmp_path / "final.mp4"
+    video.write_bytes(b"v")
+    revs = {"CriticResult": [A("c1", V(56.0, "")), A("c3", V(52.0, ""))],
+            "RenderResult": [A("r1", V(0, str(video))),
+                             A("r3", V(0, str(video)))]}
+
+    class Store:
+        def get(self, job, kind, model):
+            return (revs.get(kind) or [None])[-1]
+
+        def all_revisions(self, job, kind, model):
+            return revs.get(kind, [])
+    monkeypatch.setattr(S, "shared_store", lambda **k: Store())
+    monkeypatch.setattr(C, "_graph_status",
+                        lambda j, b: {"critic_id": "c1", "render_id": "r1"})
+    monkeypatch.setattr(C, "_project_output", lambda *a: {})
+    got = P._delivered("j", tmp_path)
+    assert got["score"] == 56.0 and got["video"] == str(video)

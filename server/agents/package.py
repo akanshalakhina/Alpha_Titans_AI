@@ -232,11 +232,23 @@ def cut_window(pieces: list[Piece], dest: Path) -> list[Path]:
 def _delivered(job_id: str, build: Path) -> dict:
     """The video the app would serve for this job, and its verdict."""
     from .artifacts import CriticResult, RenderResult, Thumbnail
-    from .compat import _project_output
+    from .compat import _graph_status, _project_output
     from .store import shared_store
     store = shared_store(outputs=build.parent)
-    render = store.get(job_id, "RenderResult", RenderResult)
-    critic = store.get(job_id, "CriticResult", CriticResult)
+    graph = _graph_status(job_id, build)
+
+    def chosen(kind, model, key):
+        # an escalation ships the BEST attempt, which need not be the last;
+        # its render and verdict are the ones to report (as compat does)
+        want = graph.get(key)
+        if want:
+            for a in store.all_revisions(job_id, kind, model):
+                if a.artifact_id == want:
+                    return a
+        return store.get(job_id, kind, model)
+
+    render = chosen("RenderResult", RenderResult, "render_id")
+    critic = chosen("CriticResult", CriticResult, "critic_id")
     thumb = store.get(job_id, "Thumbnail", Thumbnail)
     rp = render.payload if render else None
     attempts = len(store.all_revisions(job_id, "RenderResult", RenderResult))
