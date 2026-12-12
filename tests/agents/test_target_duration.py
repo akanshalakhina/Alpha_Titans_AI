@@ -98,8 +98,11 @@ def test_no_added_shot_is_longer_than_one_reads_as_a_cut(two_clips):
 def test_each_clips_moments_stay_in_the_order_they_happen(two_clips):
     plan = [_seg(1, "long.mov", 30.0, 42.0), _seg(2, "short.mov", 0.0, 6.0)]
     out, _ = ST.top_up_to_target(two_clips, plan, 34.0)
-    for cid in {s.clip_id for s in out}:
-        starts = [s.start for s in out if s.clip_id == cid]
+    # the opening shot is the hook and stays first (test_top_up_look.py);
+    # every other moment keeps the order it happens in
+    assert (out[0].clip_id, out[0].start) == ("long.mov", 30.0)
+    for cid in {s.clip_id for s in out[1:]}:
+        starts = [s.start for s in out[1:] if s.clip_id == cid]
         assert starts == sorted(starts), f"{cid} jumps backwards"
 
 

@@ -193,3 +193,74 @@ def choose(llm, span, clip, wanted: float, taken, purpose: str,
     if scores[best] < 3:
         notes.append(f"{clip.clip_id}: no candidate showed the subject clearly")
     return a, b, s, notes
+
+
+# ------------------------------------------------- many windows, one look
+#
+# The length top-up fills a long video with extra moments of the chosen
+# clips. Chosen by motion alone they were often an empty table with a hand
+# passing over it (16 Jul: the first seven shots of a five-minute cut),
+# and a reviewer's rejection of one window only moved the top-up to the
+# window beside it, which showed the same empty table. So the top-up looks
+# too: a clip's candidate windows are scored in a few batched requests, not
+# one request per shot.
+
+SCREEN_PER_CLIP = 24
+SCREEN_BATCH = 12
+
+
+def _batches(n: int, size: int) -> list[range]:
+    """Split range(n) into near-equal batches of at most `size`, none of
+    one item (a ranking needs at least two images)."""
+    if n < 2:
+        return []
+    k = -(-n // size)
+    base, extra = divmod(n, k)
+    out, i = [], 0
+    for j in range(k):
+        m = base + (1 if j < extra else 0)
+        out.append(range(i, i + m))
+        i += m
+    return out
+
+
+def screen_windows(llm, span, clip, length: float, taken, purpose: str,
+                   canvas: tuple[int, int], framing: str, about: str = ""):
+    """Candidate windows of `length` in `clip`, each scored 0-10 by eye for
+    showing the subject, best first, as `(start, end, motion, looked)`.
+    None when nothing was looked at (no candidates, no frames, no usable
+    answer), so the caller keeps the motion-only choice."""
+    cands = ST.top_windows(clip, length, taken or None, k=SCREEN_PER_CLIP,
+                           spread=clip.technical.duration /
+                           (2 * SCREEN_PER_CLIP))
+    if len(cands) < 2:
+        return None
+    vertical_canvas = canvas[1] > canvas[0]
+    fill = (framing == "fill" and
+            (clip.technical.orientation == "vertical") != vertical_canvas)
+    frames, kept = [], []
+    for i, (a, b, _s) in enumerate(cands):
+        w = b - a
+        f = strip_jpeg(clip.path, [a + 0.15 * w, a + 0.5 * w, a + 0.85 * w],
+                       canvas, fill)
+        if f:
+            frames.append(f)
+            kept.append(i)
+    looked: dict[int, float] = {}
+    for part in _batches(len(frames), SCREEN_BATCH):
+        scores, reply = rank(llm, [frames[j] for j in part], purpose, about)
+        if reply is not None:
+            span.llm(reply.tokens_in, reply.tokens_out, reply.usd)
+        if scores:
+            for j, sc in zip(part, scores):
+                looked[kept[j]] = sc
+    if not looked:
+        span.note(f"top-up shot check skipped for {clip.clip_id}: "
+                  f"no usable answer")
+        return None
+    out = [(a, b, s, looked[i]) for i, (a, b, s) in enumerate(cands)
+           if i in looked]
+    out.sort(key=lambda w: (-w[3], w[0]))
+    span.tool("shot.screen", clip=clip.clip_id, candidates=len(out),
+              good=sum(1 for w in out if w[3] >= 5))
+    return out

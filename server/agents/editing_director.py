@@ -308,7 +308,8 @@ class EditingDirectorAgent(Agent):
             notes = list(notes) + cap_notes
         segments, length_notes = ST.top_up_to_target(
             clip_set, segments, clip_set.target_seconds,
-            avoid=rejected_windows(constraints), max_shot=cap)
+            avoid=rejected_windows(constraints), max_shot=cap,
+            screen=self._top_up_screen(ctx, span, clip_set, story))
         notes = list(notes) + length_notes
         for line in length_notes:
             ctx.emit(f"plan: {line}")
@@ -894,6 +895,22 @@ class EditingDirectorAgent(Agent):
             return SC.choose(ctx.llm, span, clip, wanted, taken, purpose,
                              tuple(clip_set.canvas),
                              ctx.job.settings.framing, about)
+        return screen
+
+    @staticmethod
+    def _top_up_screen(ctx, span, clip_set, story):
+        """Look at the moments the length top-up may add (see
+        `shot_check.screen_windows`), or None for the motion-only choice."""
+        from .tools import shot_check as SC
+        if not SC.enabled() or not ctx.llm.available():
+            return None
+        about = story.logline if story is not None else ""
+        purpose = "the build or the finished model, clearly"
+
+        def screen(clip, length, taken):
+            return SC.screen_windows(ctx.llm, span, clip, length, taken,
+                                     purpose, tuple(clip_set.canvas),
+                                     ctx.job.settings.framing, about)
         return screen
 
     @staticmethod

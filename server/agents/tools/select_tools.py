@@ -357,12 +357,16 @@ def total_with_crossfades(durations: list[float], xfade: float) -> float:
 TOP_UP_SHOT = 6.0
 # Below this there is nothing worth cutting to.
 TOP_UP_MIN = 2.0
+# A looked-at window scoring below this (0-10, shot_check) is not used: an
+# empty table or a hand over the lens is worse than a shorter video.
+TOP_UP_MIN_LOOK = 5.0
 
 
 def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
                      target_seconds: float | None,
                      avoid: list[tuple[str, float, float]] | None = None,
-                     max_shot: float | None = None
+                     max_shot: float | None = None,
+                     screen=None
                      ) -> tuple[list[Segment], list[str]]:
     """Add more moments until the cut is as long as the person asked for.
 
@@ -383,6 +387,17 @@ def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
 
     Deliberately NOT done by raising `MAX_SEG`: one 15-second shot is a
     clip left running, not an edit, and the cap is in a protected file.
+
+    `screen(clip, length, taken)`, when given, LOOKS at a clip's candidate
+    windows (shot_check.screen_windows) and returns them scored for showing
+    the subject, or None if it could not look. Looked-at windows are used
+    best first and those below TOP_UP_MIN_LOOK never; a clip with none left
+    adds nothing (the shortfall is reported). Without an answer the motion
+    choice is used, as before.
+
+    The plan's FIRST shot stays first: it is the opening the director chose
+    as the hook, and earlier moments of the same clip added here used to
+    land in front of it (16 Jul: the hook became shot 8, 40s in).
 
     Returns the lengthened list and a note for each addition, so a
     degraded plan still says exactly how it reached its length.
@@ -417,41 +432,85 @@ def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
                    key=lambda c: -(c.motion.mean_ydif or 0.0))
     added: list[Segment] = []
     notes: list[str] = []
+    shot_len = round(min(max_shot or TOP_UP_SHOT, TOP_UP_SHOT), 2)
+    pools: dict[str, list | None] = {}
+    turned_down = 0
+
+    def looked_spot(clip, length):
+        """The best looked-at window left in `clip`: (st, en, sc, look),
+        False when the clip has no good one left, None if not looked."""
+        nonlocal turned_down
+        if clip.clip_id not in pools:
+            pool = screen(clip, shot_len, taken.get(clip.clip_id, []))
+            if pool is not None:
+                turned_down += sum(1 for w in pool
+                                   if w[3] < TOP_UP_MIN_LOOK)
+                pool = [w for w in pool if w[3] >= TOP_UP_MIN_LOOK]
+            pools[clip.clip_id] = pool
+        pool = pools[clip.clip_id]
+        if pool is None:
+            return None
+        while pool:
+            a, b, sc, look = pool.pop(0)
+            if any(a < y and x < b for x, y in taken.get(clip.clip_id, [])):
+                continue
+            return a, min(b, round(a + length, 2)), sc, look
+        return False
+
     progress = True
     while short >= TOP_UP_MIN and progress:
         progress = False
         for clip in order:
             if short < TOP_UP_MIN:
                 break
-            length = round(min(max_shot or TOP_UP_SHOT, TOP_UP_SHOT,
-                               short), 2)
-            spot = best_window_avoiding(clip, length,
-                                        taken.get(clip.clip_id, []))
+            length = round(min(shot_len, short), 2)
+            look = None
+            spot = looked_spot(clip, length) if screen is not None else None
+            if spot is False:
+                continue                  # looked: nothing good is left
             if spot is None:
-                continue                  # this clip has nothing left
+                spot = best_window_avoiding(clip, length,
+                                            taken.get(clip.clip_id, []))
+                if spot is None:
+                    continue              # this clip has nothing left
+            else:
+                spot, look = spot[:3], spot[3]
             st, en, sc = spot
+            if en - st < TOP_UP_MIN:
+                continue
             taken.setdefault(clip.clip_id, []).append((st, en))
+            why = (f"added to reach the {target_seconds:g}s asked for; "
+                   + (f"looked at: {look:.0f}/10 for showing the subject"
+                      if look is not None else
+                      "best unused window in this clip"))
             added.append(Segment(
                 index=1,                  # renumbered below
                 clip_id=clip.clip_id, start=st, end=en,
                 duration=round(en - st, 2), score=sc,
                 orientation=clip_set.orientation, caption="",
-                reason=(f"added to reach the {target_seconds:g}s asked for; "
-                        f"best unused window in this clip")))
+                reason=why))
             short = round(short - (en - st), 2)
             progress = True
+    if turned_down:
+        notes.append(f"{turned_down} candidate moment(s) were looked at and "
+                     f"not used: the subject was not clearly visible")
 
     if not added:
-        return segments, [
+        return segments, notes + [
             f"{short:.1f}s short of the {target_seconds:g}s asked for, and "
-            f"no unused window of {TOP_UP_MIN:g}s or more is left in any clip"]
+            f"no unused window of {TOP_UP_MIN:g}s or more is left in any clip"
+            + (" that shows the subject" if pools else "")]
+    if short >= TOP_UP_MIN and pools:
+        notes.append(f"{short:.1f}s short of the {target_seconds:g}s asked "
+                     f"for: no more moments that show the subject clearly")
 
     # Keep each clip where the planner put it, and each clip's own moments
     # in the order they happen - a cut that jumps backwards inside one clip
     # reads as a mistake.
     first_seen = {s.clip_id: i for i, s in enumerate(reversed(segments))}
-    merged = sorted(segments + added,
-                    key=lambda s: (-first_seen.get(s.clip_id, 0), s.start))
+    merged = segments[:1] + sorted(
+        segments[1:] + added,
+        key=lambda s: (-first_seen.get(s.clip_id, 0), s.start))
     notes.append(f"{len(added)} moment(s) added to reach "
                  f"{sum(s.duration for s in merged):.1f}s of the "
                  f"{target_seconds:g}s asked for")
