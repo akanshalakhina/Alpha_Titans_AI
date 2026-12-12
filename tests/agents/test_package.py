@@ -234,3 +234,30 @@ def test_short_windows_are_kept_whole():
     out, notes = PK.focus_windows([(clip, 120.0)], windows,
                                   motion=lambda p: [], focus=75.0)
     assert out == windows and notes[0]["kept"] == "whole window"
+
+
+def _revisions_given(monkeypatch, tmp_path, kind):
+    import agents.runner as R
+    seen = {}
+
+    def make_job(_src, job_id, root, settings, max_revisions=2):
+        seen["max_revisions"] = max_revisions
+        raise RuntimeError("stop here")
+    monkeypatch.setattr(R, "make_job", make_job)
+    item = P.Item(kind=kind, job_id=f"j-{kind}")
+    with pytest.raises(RuntimeError, match="stop here"):
+        P._run_item(item, None, None, print, tmp_path, 2)
+    return seen["max_revisions"]
+
+
+def test_the_long_video_gets_at_most_two_attempts(monkeypatch, tmp_path):
+    monkeypatch.delenv("AT_LONG_MAX_REVISIONS", raising=False)
+    assert _revisions_given(monkeypatch, tmp_path, "long") == 1
+    assert _revisions_given(monkeypatch, tmp_path, "short") == 2
+
+
+def test_the_long_cap_can_be_changed(monkeypatch, tmp_path):
+    monkeypatch.setenv("AT_LONG_MAX_REVISIONS", "2")
+    assert _revisions_given(monkeypatch, tmp_path, "long") == 2
+    monkeypatch.setenv("AT_LONG_MAX_REVISIONS", "junk")
+    assert _revisions_given(monkeypatch, tmp_path, "long") == 1

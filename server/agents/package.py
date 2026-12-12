@@ -298,9 +298,26 @@ def _package_item(item: Item, build: Path, vertical: bool, domain: str,
             log(f"  [{item.job_id}] branding skipped: {e}")
 
 
+# The long video: at most this many revisions, so 2 attempts (env
+# AT_LONG_MAX_REVISIONS). Each attempt is a full ~15 min render of a
+# five-minute cut, and a third attempt rarely beat the second (15 Jul:
+# 61.8 -> 70.5 -> 55.7). Shorts are quick to render and keep the default.
+LONG_MAX_REVISIONS = 1
+
+
+def long_max_revisions() -> int:
+    try:
+        return max(0, int(os.environ.get("AT_LONG_MAX_REVISIONS",
+                                          LONG_MAX_REVISIONS)))
+    except ValueError:
+        return LONG_MAX_REVISIONS
+
+
 def _run_item(item: Item, settings, llm, log, root, max_revisions) -> None:
     from .runner import job_paths, make_job, run_job, save_settings
     began = time.monotonic()
+    if item.kind == "long":
+        max_revisions = min(max_revisions, long_max_revisions())
     job = make_job(None, item.job_id, root, settings,
                    max_revisions=max_revisions)
     save_settings(job)
