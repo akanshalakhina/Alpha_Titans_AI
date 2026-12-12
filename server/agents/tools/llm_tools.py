@@ -791,8 +791,10 @@ class LLMClient:
         Returns (parsed_or_None, reply) - a None here is a normal, expected
         outcome that the caller must handle by falling back.
         """
+        # `prefer` only when asked for, so a stand-in `complete` written
+        # before it existed still works
         reply = self.complete(prompt, max_tokens, images, retries, effort,
-                              prefer=prefer)
+                              **({"prefer": prefer} if prefer else {}))
         parsed, how = _repair.parse(reply.text)
         if how not in ("clean", "empty"):
             # worth seeing: a model that always needs its commas fixed is
