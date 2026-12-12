@@ -345,7 +345,7 @@ class VisionAgent(Agent):
         # Worth far more patience than a text call: a clip refused here is
         # a clip nothing downstream can ground a beat in, so the whole story
         # ends up built on whatever else succeeded.
-        raw, reply = ctx.llm.complete_json(prompt, prefer=prefer_for("vision"), max_tokens=1200,
+        raw, reply = ctx.llm.complete_json(prompt, max_tokens=1200, prefer=prefer_for("vision"),
                                            images=frames,
                                            retries=VISION_RETRIES)
         cost = (reply.tokens_in, reply.tokens_out, reply.usd)
@@ -422,7 +422,7 @@ class VisionAgent(Agent):
                                      names=", ".join(sorted(known)))
         span.tool("llm.complete_json", pass_="cross-clip", images=0,
                   clips=len(analysed))
-        raw, reply = ctx.llm.complete_json(prompt, prefer=prefer_for("vision"), max_tokens=800)
+        raw, reply = ctx.llm.complete_json(prompt, max_tokens=800, prefer=prefer_for("vision"))
         cost = (reply.tokens_in, reply.tokens_out, reply.usd)
         span.llm(reply.tokens_in, reply.tokens_out, reply.usd)
 

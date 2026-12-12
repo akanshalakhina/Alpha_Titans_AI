@@ -183,7 +183,7 @@ class VisualReviewAgent(Agent):
             about=f" about: {about.strip()[:200]}" if about.strip() else "")
         try:
             raw, reply = ctx.llm.complete_json(
-                prompt, prefer=prefer_for("visual_review"), max_tokens=900,
+                prompt, max_tokens=900, prefer=prefer_for("visual_review"),
                 images=[base64.b64encode(f).decode() for f in frames])
         except Exception as exc:                             # noqa: BLE001
             return not_reviewed(f"the vision model failed "

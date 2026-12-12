@@ -558,7 +558,7 @@ class EditingDirectorAgent(Agent):
         # The reasoning budget is deliberately left at the model's
         # default here. This is the agent the whole cut rests on; the
         # five nodes that ask for the cheap setting are the small ones.
-        raw, reply = ctx.llm.complete_json(prompt, prefer=prefer_for("editing_director"), max_tokens=2600)
+        raw, reply = ctx.llm.complete_json(prompt, max_tokens=2600, prefer=prefer_for("editing_director"))
         if not reply.ok:
             return None, f"the model call failed ({reply.error})", reply
         if raw is None:

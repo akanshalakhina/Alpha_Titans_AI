@@ -223,7 +223,7 @@ class ContentStrategyAgent(Agent):
                                     ctx.job.settings.brief(), learned)
         span.tool("llm.complete_json", purpose="content-strategy",
                   vision=v_ok, research=r_ok, prompt_chars=len(prompt))
-        raw, reply = ctx.llm.complete_json(prompt, prefer=prefer_for("content_strategy"), max_tokens=1800)
+        raw, reply = ctx.llm.complete_json(prompt, max_tokens=1800, prefer=prefer_for("content_strategy"))
         cost = Cost(tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
                     usd=reply.usd, wall_s=round(time.time() - started, 2))
         span.llm(reply.tokens_in, reply.tokens_out, reply.usd)

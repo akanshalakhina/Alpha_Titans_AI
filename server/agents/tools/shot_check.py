@@ -148,7 +148,7 @@ def rank(llm, frames: list[bytes], purpose: str, about: str = ""):
         about=f" about: {about.strip()[:200]}" if about.strip() else "")
     try:
         parsed, reply = llm.complete_json(
-            prompt, prefer=prefer_for("shot_check"), max_tokens=300,
+            prompt, max_tokens=300, prefer=prefer_for("shot_check"),
             images=[base64.b64encode(f).decode() for f in frames])
     except Exception:                                       # noqa: BLE001
         return None, None
