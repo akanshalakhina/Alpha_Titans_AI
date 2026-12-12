@@ -205,6 +205,27 @@ def _refresh_insights(log) -> None:
             "the agents use the last ones")
 
 
+def music_dir() -> Path:
+    return Path(os.environ.get("AT_MUSIC_DIR") or (WORK_ROOT / "music"))
+
+
+def _sync_music(log) -> None:
+    """Licensed tracks for the Music agent's moods: `<bucket>/music/<mood>/`
+    is mirrored to music_dir() before each day, so adding a track to the
+    library means uploading it to the bucket. Never blocks a build: no
+    folder, no access or no network leaves the last copy (or none, and the
+    score is composed as before)."""
+    d = music_dir()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        _gs("rsync", "--recursive", f"{BUCKET}/music", str(d))
+        n = sum(1 for p in d.rglob("*") if p.is_file())
+        log(f"music library synced: {n} file(s) in {d}")
+    except Exception as e:                     # noqa: BLE001
+        log(f"music library not synced ({type(e).__name__}); "
+            "using what is already on the VM")
+
+
 def build_day(day: str, log=print) -> dict:
     """Copy, build, deliver one shooting day. Returns the record written."""
     job = job_id_for(day)
@@ -219,12 +240,14 @@ def build_day(day: str, log=print) -> dict:
         f"(log: {run_log})")
     began = time.monotonic()
     _refresh_insights(log)
+    _sync_music(log)
     server = Path(__file__).resolve().parents[1]
     with run_log.open("a", encoding="utf-8") as fh:
         rc = subprocess.run(
             [sys.executable, "-m", "agents.runner", "package", "--src",
              str(src), "--job-id", job, "--shorts", str(SHORTS)],
             cwd=server, stdout=fh, stderr=subprocess.STDOUT,
+            env={**os.environ, "AT_MUSIC_DIR": str(music_dir())},
             timeout=RUN_TIMEOUT_S).returncode
 
     from agents.package import PACKAGE_FILE

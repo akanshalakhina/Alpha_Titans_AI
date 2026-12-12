@@ -406,11 +406,25 @@ def run_music(job_id: str, spec: RenderSpec, on_line=None,
         from . import score_tools as _score
         duration, marks = _cut_shape(spec)
         track = None
-        # An AI-composed track first, when one is configured (Lyria 3 on
-        # Google Cloud, see ai_music.py); the code-composed score is the
-        # fallback, so a refusal or an outage still leaves the cut scored.
+        # A licensed track from the music library first, in the mood the
+        # Music agent chose (music_library.py). Then an AI-composed track
+        # when one is configured (Lyria 3, ai_music.py); the code-composed
+        # score is the last fallback, so the cut is always scored.
+        import os as _os
+        from . import music_library as _lib
+        if (_os.environ.get("AT_MUSIC_LIBRARY") or "on").lower() != "off":
+            try:
+                track, lib_plan = _lib.build(
+                    getattr(music, "mood", None) or "lofi", duration,
+                    job_id, Path(spec.build_dir) / "_library_score.wav",
+                    on_line=emit)
+            except Exception as exc:                        # noqa: BLE001
+                track, lib_plan = None, {"provider": "library",
+                                         "why": type(exc).__name__}
+            if track is not None:
+                plan = lib_plan
         from . import ai_music as _ai
-        if _ai.enabled():
+        if track is None and _ai.enabled():
             track, ai_plan = _ai.compose(music, job_id, spec.build_dir,
                                          duration, marks, on_line=emit,
                                          images=_cut_frames(spec))

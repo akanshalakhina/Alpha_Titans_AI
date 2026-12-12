@@ -87,6 +87,14 @@ def fake(tmp_path, monkeypatch):
             else:
                 bucket[dst] = Path(src).read_bytes()
             return P(0)
+        if args[0] == "rsync":
+            src, dst = args[2], Path(args[3])
+            for k, v in bucket.items():
+                if k.startswith(src + "/"):
+                    f = dst / k[len(src) + 1:]
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_bytes(v)
+            return P(0)
         raise AssertionError(args)
 
     monkeypatch.setattr(B, "_gs", gs)
@@ -99,6 +107,7 @@ def fake(tmp_path, monkeypatch):
 
     def fake_run(cmd, **kw):
         assert cmd[1:4] == ["-m", "agents.runner", "package"]
+        fake.env = kw.get("env") or {}
         assert cmd[cmd.index("--shorts") + 1] == str(B.SHORTS)
         items = []
         if fake.produce:
@@ -160,3 +169,24 @@ def test_a_day_that_keeps_failing_is_left_for_a_person(fake):
     assert B.main([]) == 1
     assert failed in fake.bucket
     assert B.main(["--pending"]) == 0, "a failed day blocks the queue"
+
+
+def test_the_music_library_is_synced_from_the_bucket_before_a_build(fake):
+    fake.bucket[f"{ROOT}/music/bright/track one.mp3"] = b"song"
+    assert B.main([]) == 0
+    lib = B.music_dir()
+    assert (lib / "bright" / "track one.mp3").read_bytes() == b"song"
+    # and the build is told where it is
+    assert fake.env["AT_MUSIC_DIR"] == str(lib)
+
+
+def test_a_failed_music_sync_does_not_stop_the_build(fake, monkeypatch):
+    real = B._gs
+
+    def gs(*args, check=True):
+        if args[0] == "rsync":
+            raise RuntimeError("gcloud storage rsync: no access")
+        return real(*args, check=check)
+    monkeypatch.setattr(B, "_gs", gs)
+    assert B.main([]) == 0
+    assert f"{ROOT}/finished/2026/07/16/DONE.json" in fake.bucket
