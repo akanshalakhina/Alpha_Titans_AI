@@ -40,6 +40,7 @@ from .artifacts import (Artifact, Cost, Decision, EditPlan, RenderResult,
                         ShotReview, VisualReview)
 from .base import Agent, AgentContext
 from .trace import TraceSpan
+from .tools.llm_tools import prefer_for
 
 WEAK_BELOW = 4.0
 MAX_SHOTS = 12          # one request; beyond this the strips get too small
@@ -182,7 +183,7 @@ class VisualReviewAgent(Agent):
             about=f" about: {about.strip()[:200]}" if about.strip() else "")
         try:
             raw, reply = ctx.llm.complete_json(
-                prompt, max_tokens=900,
+                prompt, prefer=prefer_for("visual_review"), max_tokens=900,
                 images=[base64.b64encode(f).decode() for f in frames])
         except Exception as exc:                             # noqa: BLE001
             return not_reviewed(f"the vision model failed "

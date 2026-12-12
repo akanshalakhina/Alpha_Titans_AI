@@ -69,6 +69,7 @@ from .artifacts import (Animation, Artifact, Caption, CaptionLine,
                         ClipAnalysisSet, Cost, Decision, Story, Voiceover)
 from .base import Agent, AgentContext
 from .trace import TraceSpan
+from .tools.llm_tools import prefer_for
 
 PROMPT_VERSION = "caption-prompt-v1"
 MAX_LINES = 16
@@ -427,7 +428,7 @@ class CaptionAgent(Agent):
         span.tool("llm.complete_json", purpose="caption",
                   beats=len(b.candidates), max_chars=b.max_chars,
                   prompt_chars=len(prompt))
-        raw, reply = ctx.llm.complete_json(prompt, max_tokens=1400, effort="low")
+        raw, reply = ctx.llm.complete_json(prompt, prefer=prefer_for("caption"), max_tokens=1400, effort="low")
         cost = Cost(tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
                     usd=reply.usd, wall_s=round(time.time() - started, 2))
         span.llm(reply.tokens_in, reply.tokens_out, reply.usd)

@@ -437,6 +437,28 @@ def vision_profile() -> dict | None:
     return {"key": key, "model": mdl, "provider": prov, "base_url": base}
 
 
+# The agents whose calls decide what the video IS: which footage is seen as
+# good, what the cut and story are, whether a render is accepted, and what
+# the viewer reads first. They ask Claude first (when a Claude key is set);
+# the configured provider is their fallback. AT_PREFER_CLAUDE overrides:
+# "off" for none, "all" for every agent, or a comma list of agent names.
+PREFER_CLAUDE_DEFAULT = ("vision", "visual_review", "shot_check",
+                         "content_strategy", "story", "editing_director",
+                         "title", "caption", "thumbnail")
+
+
+def prefer_for(agent: str) -> str | None:
+    """"claude" when `agent` should ask Claude first, else None."""
+    raw = (_env("AT_PREFER_CLAUDE") or "").strip().lower()
+    if raw in ("off", "0", "none", "no"):
+        return None
+    if raw == "all":
+        return "claude"
+    names = ([x.strip() for x in raw.split(",") if x.strip()] if raw
+             else PREFER_CLAUDE_DEFAULT)
+    return "claude" if agent in names else None
+
+
 def claude_fallback() -> dict | None:
     """Claude as the stand-in when the configured provider fails, or None.
 
@@ -531,7 +553,8 @@ class LLMClient:
                  images: list[str] | None = None,
                  retries: int | None = None,
                  effort: str | None = None,
-                 json_mode: bool = True) -> LLMReply:
+                 json_mode: bool = True,
+                 prefer: str | None = None) -> LLMReply:
         """One call. `images` are base64 JPEGs, for the vision path.
 
         The injected transport is given the images too, so a test can assert
@@ -541,6 +564,11 @@ class LLMClient:
         refused VISION call costs a whole clip - nothing downstream can
         ground a beat in footage nobody looked at - so the Vision agent
         asks for more, and it has a 900s deadline to spend.
+
+        `prefer="claude"` asks Claude FIRST when a Claude key is set, for a
+        call where its judgement is worth the cost (choosing a thumbnail
+        from frames). If Claude fails, the call goes on to the configured
+        provider as usual. With no Claude key it changes nothing.
         """
         if self._transport is not None:
             try:
@@ -549,6 +577,25 @@ class LLMClient:
                 # transports written before images existed take two arguments
                 return self._transport(prompt, max_tokens)
         fb = claude_fallback()
+        if prefer == "claude" and fb:
+            first = self._complete_live(prompt, max_tokens, images, 2, None,
+                                        json_mode, profile=fb)
+            if not first.error:
+                first.meta = {**(first.meta or {}), "preferred": "claude"}
+                return first
+            fb_failed = first
+        else:
+            fb_failed = None
+        reply = self._complete_default(prompt, max_tokens, images, retries,
+                                       effort, json_mode,
+                                       None if fb_failed else fb)
+        if fb_failed is not None:
+            _carry_cost(reply, fb_failed)
+        return reply
+
+    def _complete_default(self, prompt, max_tokens, images, retries, effort,
+                          json_mode, fb) -> LLMReply:
+        """The configured provider, with Claude as its stand-in."""
         if not api_key():
             if fb:
                 return self._via_claude(fb, prompt, max_tokens, images,
@@ -735,7 +782,8 @@ class LLMClient:
     def complete_json(self, prompt: str, max_tokens: int = 1600,
                       images: list[str] | None = None,
                       retries: int | None = None,
-                      effort: str | None = None) -> tuple[Any, LLMReply]:
+                      effort: str | None = None,
+                      prefer: str | None = None) -> tuple[Any, LLMReply]:
         """Call, then pull a JSON value out of whatever came back.
 
         Reuses vision._json_from, which walks the reply for a balanced JSON
@@ -743,7 +791,8 @@ class LLMClient:
         Returns (parsed_or_None, reply) - a None here is a normal, expected
         outcome that the caller must handle by falling back.
         """
-        reply = self.complete(prompt, max_tokens, images, retries, effort)
+        reply = self.complete(prompt, max_tokens, images, retries, effort,
+                              prefer=prefer)
         parsed, how = _repair.parse(reply.text)
         if how not in ("clean", "empty"):
             # worth seeing: a model that always needs its commas fixed is

@@ -38,6 +38,7 @@ import os
 import subprocess
 
 from . import select_tools as ST
+from .llm_tools import prefer_for
 
 CANDIDATES = 6
 LONG_SIDE = 384
@@ -147,7 +148,7 @@ def rank(llm, frames: list[bytes], purpose: str, about: str = ""):
         about=f" about: {about.strip()[:200]}" if about.strip() else "")
     try:
         parsed, reply = llm.complete_json(
-            prompt, max_tokens=300,
+            prompt, prefer=prefer_for("shot_check"), max_tokens=300,
             images=[base64.b64encode(f).decode() for f in frames])
     except Exception:                                       # noqa: BLE001
         return None, None

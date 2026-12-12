@@ -70,6 +70,7 @@ from .artifacts import (Artifact, ContentStrategy, Cost, Decision, EditPlan,
                         VisionAnalysis)
 from .base import Agent, AgentContext
 from .trace import TraceSpan
+from .tools.llm_tools import prefer_for
 
 PROMPT_VERSION = "thumbnail-prompt-v2"
 MAX_CANDIDATES = 24
@@ -440,7 +441,7 @@ class ThumbnailAgent(Agent):
         span.tool("llm.complete_json", purpose="thumbnail",
                   candidates=len(basis["candidates"]), images=len(frames),
                   prompt_chars=len(prompt))
-        raw, reply = ctx.llm.complete_json(prompt, max_tokens=900,
+        raw, reply = ctx.llm.complete_json(prompt, prefer=prefer_for("thumbnail"), max_tokens=900,
                                            images=frames or None,
                                            effort="low")
         if seen and (not reply.ok or not isinstance(raw, dict)):
@@ -449,7 +450,7 @@ class ThumbnailAgent(Agent):
             seen = False
             prompt = self._build_prompt(story, strategy, vision, plan,
                                         basis["candidates"])
-            raw, reply = ctx.llm.complete_json(prompt, max_tokens=900,
+            raw, reply = ctx.llm.complete_json(prompt, prefer=prefer_for("thumbnail"), max_tokens=900,
                                                effort="low")
         basis["seen"] = seen
         cost = Cost(tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,

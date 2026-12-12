@@ -62,6 +62,7 @@ def _learned(ctx) -> str:
 from .tools import select_tools as ST
 from .tools.llm_tools import LLMReply
 from .trace import TraceSpan
+from .tools.llm_tools import prefer_for
 
 # How far before the hook moment the opening starts: enough to land on it,
 # not so much that the first second is something else.
@@ -557,7 +558,7 @@ class EditingDirectorAgent(Agent):
         # The reasoning budget is deliberately left at the model's
         # default here. This is the agent the whole cut rests on; the
         # five nodes that ask for the cheap setting are the small ones.
-        raw, reply = ctx.llm.complete_json(prompt, max_tokens=2600)
+        raw, reply = ctx.llm.complete_json(prompt, prefer=prefer_for("editing_director"), max_tokens=2600)
         if not reply.ok:
             return None, f"the model call failed ({reply.error})", reply
         if raw is None:
