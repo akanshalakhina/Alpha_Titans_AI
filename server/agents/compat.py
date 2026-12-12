@@ -575,14 +575,25 @@ def build_job_json(job_id: str, root: Path | None = None) -> dict:
         raise NotAnAgentJob(
             f"no agent artifacts for {job_id} in {db_source} store {db}")
 
-    render = store.get(job_id, "RenderResult", RenderResult)
-    critic = store.get(job_id, "CriticResult", CriticResult)
+    graph = _graph_status(job_id, build)
+
+    def chosen(kind, model, key):
+        # The attempt the graph settled on (an escalation ships the best
+        # attempt, which need not be the last); else the latest revision.
+        want = graph.get(key)
+        if want:
+            for a in store.all_revisions(job_id, kind, model):
+                if a.artifact_id == want:
+                    return a
+        return store.get(job_id, kind, model)
+
+    render = chosen("RenderResult", RenderResult, "render_id")
+    critic = chosen("CriticResult", CriticResult, "critic_id")
     title = store.get(job_id, "Title", Title)
     if render is None and not (build / "output.json").exists():
         raise NotAnAgentJob(f"job {job_id} has no finished render to publish")
 
     trace_rows = TraceRecorder(db).for_job(job_id)
-    graph = _graph_status(job_id, build)
     settings = _read_settings(build)
 
     attempts = len(store.all_revisions(job_id, "RenderResult", RenderResult))

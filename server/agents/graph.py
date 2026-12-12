@@ -1065,6 +1065,12 @@ def node_critic(state: GraphState) -> dict:
         "critic_id": art.artifact_id,
     })
 
+    # Each attempt renders over the same file. Keep a copy of the best one so
+    # far, so an escalation can ship it rather than a worse last attempt.
+    if result.verdict != "PASS" and _best_attempt(history) is history[-1]:
+        history[-1]["kept"] = _keep_copy(render_art.payload.video_path,
+                                         history)
+
     out: dict = {"critic_id": art.artifact_id, "verdict": result.verdict,
                  "history": history}
 
@@ -1090,14 +1096,79 @@ def node_critic(state: GraphState) -> dict:
     return out
 
 
+KEPT_SUFFIX = ".best"
+
+
+def _best_attempt(history: list[dict]) -> dict | None:
+    """The highest-scoring attempt; on a tie, the later one."""
+    best = None
+    for h in history:
+        if best is None or (h.get("score") or 0) >= (best.get("score") or 0):
+            best = h
+    return best
+
+
+def _keep_copy(video: str | None, history: list[dict]) -> str | None:
+    """Copy `video` aside as the best attempt so far; drop older copies."""
+    import shutil
+    if not video or not Path(video).is_file():
+        return None
+    src = Path(video)
+    kept = src.with_name(f".{src.stem}{KEPT_SUFFIX}{src.suffix}")
+    try:
+        shutil.copyfile(src, kept)
+    except OSError:
+        return None
+    for h in history[:-1]:
+        h.pop("kept", None)
+    return str(kept)
+
+
+def _drop_kept(history: list[dict]) -> None:
+    for h in history:
+        k = h.get("kept")
+        if k:
+            Path(k).unlink(missing_ok=True)
+
+
 def node_finish(state: GraphState) -> dict:
+    _drop_kept(state.get("history") or [])
     return {"status": "done"}
 
 
 def node_escalate(state: GraphState) -> dict:
-    return {"status": "escalated",
-            "error": state.get("error")
-                     or "maximum revisions reached without a passing render"}
+    """Hand the job to a human, with the BEST attempt rather than the last.
+
+    Each revision renders over the same file, and a revision can score lower
+    than the one before it. When the best attempt was not the last, its kept
+    copy is moved back over the video and the ids the packaging steps read
+    (render, edit plan, critic) point at that attempt again.
+    """
+    out = {"status": "escalated",
+           "error": state.get("error")
+                    or "maximum revisions reached without a passing render"}
+    history = list(state.get("history") or [])
+    best = _best_attempt(history)
+    if best is None or best is history[-1]:
+        _drop_kept(history)
+        return out
+    kept, video = best.get("kept"), best.get("video")
+    if kept and video and Path(kept).is_file():
+        import os
+        os.replace(kept, video)
+        best.pop("kept", None)
+        out.update(render_id=best["render_id"],
+                   edit_plan_id=best["edit_plan_id"],
+                   critic_id=best["critic_id"])
+        try:
+            runtime_for(state["job_id"]).log.append(
+                f"escalate: shipping attempt {best['attempt']} "
+                f"(score {best.get('score')}), not the last attempt "
+                f"(score {history[-1].get('score')})")
+        except Exception:                 # noqa: BLE001 - log only
+            pass
+    _drop_kept(history)
+    return out
 
 
 def node_thumbnail(state: GraphState) -> dict:
