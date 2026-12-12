@@ -74,6 +74,7 @@ from .tools.llm_tools import prefer_for
 
 PROMPT_VERSION = "thumbnail-prompt-v2"
 MAX_CANDIDATES = 24
+SAMPLE_FRACS = (0.25, 0.75)    # extra frames of each kept shot
 MAX_CHOICES = 3
 MAX_LIST = 8
 GRAB_TIMEOUT_S = 120.0
@@ -408,6 +409,17 @@ class ThumbnailAgent(Agent):
             add(seg, (seg.start + seg.end) / 2, "plan_segment",
                 what=seg.reason if seg.reason else "")
 
+        # More of each kept shot than its middle: the frames above are where
+        # upstream LOOKED, which on a hands-on build is often mid-assembly
+        # (a hand, the battery box). Looking at the delivered frames, the
+        # model picks far better when it also sees the rest of each shot.
+        for frac in SAMPLE_FRACS:
+            for seg in plan.segments:
+                t = seg.start + (seg.end - seg.start) * frac
+                if inside(seg, t):
+                    add(seg, t, "segment_sample",
+                        what=seg.reason if seg.reason else "")
+
         # references upstream produced that this cut does not contain
         unrealisable = 0
         for vc in (vision.analysed_clips if vision else []):
@@ -550,7 +562,9 @@ class ThumbnailAgent(Agent):
                      f"segment {c.segment_index} of {n}")
             kind = {"vision_moment": "a moment Vision picked out",
                     "measured_window": "the busiest measured stretch",
-                    "plan_segment": "the middle of this segment"}[c.source]
+                    "plan_segment": "the middle of this segment",
+                    "segment_sample": "another moment of this segment"
+                    }[c.source]
             rows.append("    [%d] %s, %s%s" % (
                 c.index, where, kind, f": {c.what}" if c.what else ""))
         return PROMPT.format(brief=brief, story=stext,

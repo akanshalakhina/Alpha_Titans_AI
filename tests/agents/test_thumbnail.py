@@ -223,15 +223,19 @@ def test_a_moment_inside_a_crossfade_is_not_offered(th_ctx, tracer_span,
 def test_every_segment_offers_at_least_its_middle(th_ctx, tracer_span,
                                                   video):
     p = run(th_ctx, tracer_span, video, vision=None).payload
-    assert [c.source for c in p.candidates] == ["plan_segment"] * 2
-    assert [c.clip_at for c in p.candidates] == [2.0, 2.5]
+    middles = [c for c in p.candidates if c.source == "plan_segment"]
+    assert [c.clip_at for c in middles] == [2.0, 2.5]
+    # everything else offered is another frame of a kept shot
+    assert {c.source for c in p.candidates} <= {"plan_segment",
+                                                "segment_sample"}
 
 
 def test_the_same_frame_is_not_offered_twice(th_ctx, tracer_span, video):
     """LIVELY's moment, best window and segment middle are all ~2.0s."""
     p = run(th_ctx, tracer_span, video).payload
-    seg1 = [c for c in p.candidates if c.segment_index == 1]
-    assert len(seg1) == 1 and seg1[0].source == "vision_moment"
+    near = [c for c in p.candidates
+            if c.segment_index == 1 and abs(c.clip_at - 2.0) < 0.5]
+    assert len(near) == 1 and near[0].source == "vision_moment"
 
 
 def test_candidate_indices_are_the_contract():
@@ -439,7 +443,10 @@ def test_the_prompt_offers_indices_not_times(th_ctx, tracer_span, video):
     assert UNUSED not in prompt
 
 
-def test_one_candidate_never_calls_the_model(th_ctx, tracer_span, video):
+def test_one_candidate_never_calls_the_model(th_ctx, tracer_span, video,
+                                            monkeypatch):
+    import agents.thumbnail as TH
+    monkeypatch.setattr(TH, "SAMPLE_FRACS", ())
     seen = []
     th_ctx.llm = th_llm({"choices": [0]}, record=seen)
     one = EditPlan(segments=[a_plan().segments[0]], total_duration=3.0,
@@ -784,3 +791,13 @@ def test_a_failed_look_falls_back_to_choosing_by_description(th_ctx,
 
     assert calls == [True, False]
     assert art.payload.live and not art.degraded
+
+
+def test_more_of_each_kept_shot_is_offered(th_ctx, tracer_span, video):
+    """The middle of a shot is often mid-assembly; the model sees more."""
+    p = run(th_ctx, tracer_span, video, vision=None).payload
+    samples = [c for c in p.candidates if c.source == "segment_sample"]
+    assert samples, "no extra frames were offered"
+    for c in samples:                      # each is a frame the cut kept
+        seg = a_plan().segments[c.segment_index - 1]
+        assert seg.start < c.clip_at < seg.end

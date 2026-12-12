@@ -1934,7 +1934,8 @@ ThumbnailOperation = Literal["frame_grab"]
 #   vision_moment    an index into a clip's Vision `interesting_moments`
 #   measured_window  the middle of a clip's measured best window
 #   plan_segment     the middle of a segment the final EditPlan kept
-ThumbnailSource = Literal["vision_moment", "measured_window", "plan_segment"]
+ThumbnailSource = Literal["vision_moment", "measured_window", "plan_segment",
+                          "segment_sample"]
 ThumbnailType = Literal["reasoned", "degraded", "minimal"]
 
 
