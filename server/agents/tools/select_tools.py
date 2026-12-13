@@ -211,6 +211,49 @@ def top_windows(clip: ClipAnalysis, length: float, taken=None, k: int = 4,
     return out
 
 
+def calm_windows(clip: ClipAnalysis, length: float, taken=None, k: int = 3,
+                 step: float = 0.5, spread: float = 0.0
+                 ) -> list[tuple[float, float, float]]:
+    """The `k` steadiest windows of `length`, as `top_windows` returns them.
+
+    In build footage most motion is a hand or an arm, so the busiest windows
+    are mostly hands. A finished model resting on the table barely moves and
+    was never offered as a choice. These are candidates only: the shot check
+    still looks at each one, so an empty table or a dead stretch loses there.
+    """
+    dur = clip.technical.duration
+    if length > dur or length <= 0:
+        return []
+    d = clip.to_planner_dict()
+    rate = float(d.get("sample_fps") or 0.0)
+    series = d.get("ydif") or []
+    if rate <= 0 or not series:
+        return []
+    scored = []
+    t = 0.0
+    while t + length <= dur + 1e-6:
+        if not taken or not _overlaps(t, t + length, taken):
+            i0 = int(t * rate)
+            i1 = max(int((t + length) * rate), i0 + 1)
+            values = series[i0:i1]
+            if values:
+                # mean motion, plus a share of the peak so one hand passing
+                # through an otherwise still shot does not look steady
+                calm = sum(values) / len(values) + 0.25 * max(values)
+                scored.append((calm, round(t, 2)))
+        t += step
+    scored.sort()
+    gap = max(length, spread)
+    out: list[tuple[float, float, float]] = []
+    for _calm, a in scored:
+        if all(abs(a - x) >= gap for x, _, _ in out):
+            b = round(a + length, 2)
+            out.append((a, b, round(float(build_video.window_score(d, a, b)), 3)))
+            if len(out) == k:
+                break
+    return out
+
+
 def _highest_motion_window(clip: ClipAnalysis, length: float):
     """The window with the highest RAW mean motion, ignoring freeze penalty.
 
@@ -366,7 +409,7 @@ def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
                      target_seconds: float | None,
                      avoid: list[tuple[str, float, float]] | None = None,
                      max_shot: float | None = None,
-                     screen=None
+                     screen=None, *, story_first=False
                      ) -> tuple[list[Segment], list[str]]:
     """Add more moments until the cut is as long as the person asked for.
 
@@ -405,9 +448,25 @@ def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
     if not target_seconds or not segments:
         return segments, []
     have = sum(s.duration for s in segments)
+    policy_notes = []
+    if any(s.beat_index is not None for s in segments):
+        # Intentional edits keep their narrative order on Shorts as well.
+        story_first = True
+    if story_first:
+        # Added screen time may be at most one fifth of the resulting raw cut.
+        # Keep the bookends and never pad a long story with unseen windows.
+        cap = round(have * 1.25, 2)
+        # A Short's target is a length for its format, not padding: it may
+        # be filled up to it, still only with looked-at, clean moments.
+        if target_seconds >= 60 and target_seconds > cap:
+            policy_notes.append(f"Story first: {target_seconds:g}s is a ceiling; "
+                                f"limiting additions to {cap - have:.1f}s")
+            target_seconds = cap
+        if screen is None or len(segments) < 2:
+            return segments, policy_notes + ["No reviewed story inserts available"]
     short = target_seconds - have
     if short < TOP_UP_MIN:
-        return segments, []
+        return segments, policy_notes
 
     taken: dict[str, list[tuple[float, float]]] = {}
     for s in segments:
@@ -431,7 +490,7 @@ def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
     order = sorted((c for c in clip_set.clips if c.clip_id in chosen),
                    key=lambda c: -(c.motion.mean_ydif or 0.0))
     added: list[Segment] = []
-    notes: list[str] = []
+    notes = policy_notes
     shot_len = round(min(max_shot or TOP_UP_SHOT, TOP_UP_SHOT), 2)
     pools: dict[str, list | None] = {}
     turned_down = 0
@@ -445,7 +504,8 @@ def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
             if pool is not None:
                 turned_down += sum(1 for w in pool
                                    if w[3] < TOP_UP_MIN_LOOK)
-                pool = [w for w in pool if w[3] >= TOP_UP_MIN_LOOK]
+                minimum = 7 if story_first else TOP_UP_MIN_LOOK
+                pool = [w for w in pool if w[3] >= minimum]
             pools[clip.clip_id] = pool
         pool = pools[clip.clip_id]
         if pool is None:
@@ -468,6 +528,8 @@ def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
             spot = looked_spot(clip, length) if screen is not None else None
             if spot is False:
                 continue                  # looked: nothing good is left
+            if spot is None and story_first:
+                continue
             if spot is None:
                 spot = best_window_avoiding(clip, length,
                                             taken.get(clip.clip_id, []))
@@ -508,9 +570,22 @@ def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
     # in the order they happen - a cut that jumps backwards inside one clip
     # reads as a mistake.
     first_seen = {s.clip_id: i for i, s in enumerate(reversed(segments))}
-    merged = segments[:1] + sorted(
-        segments[1:] + added,
-        key=lambda s: (-first_seen.get(s.clip_id, 0), s.start))
+    if story_first:
+        # Insert beside a related moment, without reordering any story beats.
+        merged = list(segments)
+        for extra in added:
+            def distance(slot):
+                left, right = merged[slot - 1], merged[slot]
+                before = (abs(extra.start - left.end)
+                          if left.clip_id == extra.clip_id else float("inf"))
+                after = (abs(right.start - extra.end)
+                         if right.clip_id == extra.clip_id else float("inf"))
+                return min(before, after)
+            merged.insert(min(range(1, len(merged)), key=distance), extra)
+    else:
+        merged = segments[:1] + sorted(
+            segments[1:] + added,
+            key=lambda s: (-first_seen.get(s.clip_id, 0), s.start))
     notes.append(f"{len(added)} moment(s) added to reach "
                  f"{sum(s.duration for s in merged):.1f}s of the "
                  f"{target_seconds:g}s asked for")

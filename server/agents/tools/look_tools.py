@@ -128,6 +128,10 @@ def timelapse(segs: list[dict], clip_len: dict[str, float],
         if pos - 1 in taken or pos + 1 in taken:
             continue
         s = segs[pos]
+        if s.get("checked"):
+            # 13 Dec: a 5.5s close-up the shot check had passed became a 3x
+            # pan over 16.5s of source, mostly an empty table
+            continue
         slot = s["end"] - s["start"]
         if slot < MIN_SLOT:
             continue
@@ -259,7 +263,7 @@ def finish(manifest: dict, *, long_form: bool) -> dict:
                 kind = "push"                      # push in on the reveal
             elif 0 < pos and s["index"] not in sped and pos % 4 == 2:
                 kind = "close"                     # a close-up now and then
-            if kind:
+            if kind and not s.get("crop"):
                 s["zoom"] = kind
                 report["zoom"].append({"index": s["index"], "zoom": kind})
     g = (glimpse(segs, manifest.get("clips")) if long_form

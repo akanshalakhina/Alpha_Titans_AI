@@ -1,30 +1,10 @@
 """
 Critic / QA Agent.
 
-It judges the ACTUAL RENDERED MP4. Every figure below is measured from the
-file on disk: the container is probed, the stream is fully decoded, and the
-output's own YDIF series is measured with the same filter chain the pipeline
-uses on source clips. Nothing here reads the EditPlan to decide whether the
-video is good - the plan is consulted only to route a revision at the agent
-that can fix what was measured.
-
-PHASE 1 SCOPE, STATED PLAINLY
------------------------------
-Technical:  frame count, resolution, fps, duration, loudness, black frames,
-            decode validity.
-Creative:   ONE dimension - the first-3-second hook - scored from the
-            rendered file's own motion against its own median.
-
-The other nine creative dimensions in the architecture (pacing, dead sections,
-visual variety, transition quality, animation, captions, music sync, story
-coherence, payoff) are NOT implemented here and are not faked. A dimension
-that was not measured is absent from the result rather than present with an
-invented number.
-
-No LLM is used in Phase 1. The creative check is a measurement, not a
-judgement, so `unreviewed_creative` is reported honestly: the nine unscored
-dimensions mean this critic has looked at one narrow thing well rather than
-everything badly.
+The critic decodes the render and checks its technical properties. The
+creative score combines measured opening motion, available visual review
+scores and a planned beat-grid alignment estimate. Missing measurements
+never earn points. An incomplete requested review requires a human.
 """
 
 from __future__ import annotations
@@ -39,7 +19,11 @@ from .base import Agent, AgentContext
 from .tools import verify_tools as VT
 from .trace import TraceSpan
 
-DEFAULT_PASS_THRESHOLD = 65.0
+DEFAULT_PASS_THRESHOLD = 80.0
+WEIGHTS = {"progression": 20, "shots_show_subject": 20, "pace": 15,
+           "music_sync": 15, "first_3s_hook": 10, "continuity": 10,
+           "variety": 5, "payoff": 5, "hand_free": 10}
+
 
 # Opening cap applied by a hook revision. Long openings on flat footage are the
 # common failure; 8s leaves room for a real shot while forcing a tighter start.
@@ -73,6 +57,12 @@ class CriticAgent(Agent):
                 ) -> tuple[Artifact[CriticResult], RevisionRequest | None]:
         started = time.time()
         path = render.video_path
+        measurements_only = (visual is not None and not visual.reviewed and
+                             visual.summary.startswith("not reviewed: switched off"))
+        if measurements_only and pass_threshold == DEFAULT_PASS_THRESHOLD:
+            # The explicit review-off workflow uses the original motion scale,
+            # on which a typical opening scores 70. This is not creative QA.
+            pass_threshold = 65.0
         inputs_hash = self.hash_inputs(
             path, attempt, pass_threshold,
             visual.model_dump(mode="json") if visual else None)
@@ -82,10 +72,26 @@ class CriticAgent(Agent):
         shots = self._shots(visual)
         if shots is not None:
             creative.append(shots)
+            for dim in ("progression", "pace", "continuity", "variety", "payoff",
+                        "hand_free"):
+                if dim in visual.ratings:
+                    creative.append(CreativeCheck(
+                        dimension=dim, score=visual.ratings[dim], confidence=0.65,
+                        evidence=("Share of each frame covered by hands or arms, "
+                                  "from sampled frames" if dim == "hand_free" else
+                                  "Visual estimate from sampled frames and shot durations")))
+        if (not measurements_only and render.beat_error_s is not None
+                and render.music_source == "generate"):
+            creative.append(CreativeCheck(
+                dimension="music_sync", confidence=0.7, routes_to="music",
+                score=max(0, 100 - 400 * abs(render.beat_error_s)),
+                evidence=f"Mean planned beat-to-cut error: {render.beat_error_s:.3f}s; "
+                         "not a listening test"))
         short = self._short_length(plan, render)
         if short is not None:
             creative.append(short)
         weak = self._weak_windows(visual)
+        mismatches = [s for s in visual.shots if s.caption_ok is False] if visual else []
 
         blocking = [t for t in technical
                     if not t.passed and t.severity == "blocking"]
@@ -98,6 +104,20 @@ class CriticAgent(Agent):
                        else "ESCALATE")
             summary = ("blocking technical failure: "
                        + "; ".join(t.check for t in blocking))
+        elif (visual is not None and not measurements_only
+              and (not visual.reviewed or visual.attempt != attempt or
+                   {s.index for s in visual.shots} != {s.index for s in plan.segments})):
+            verdict = "ESCALATE"
+            summary = (f"Incomplete visual review: {len(visual.shots)}/"
+                       f"{len(plan.segments)} shots; manual review required")
+        elif weak and revision_count >= max_revisions:
+            verdict = "ESCALATE"
+            summary = f"{len(weak)} weak shot(s) remain; manual review required"
+        elif mismatches:
+            verdict = "REVISE" if revision_count < max_revisions else "ESCALATE"
+            summary = ("Caption mismatch; correct the affected beats and re-check"
+                       if verdict == "REVISE" else
+                       "Caption mismatch persists; manual review required")
         elif (overall >= pass_threshold and weak
               and revision_count < max_revisions):
             verdict, summary = "REVISE", (
@@ -108,14 +128,23 @@ class CriticAgent(Agent):
             verdict, summary = "PASS", (
                 "technical checks passed and the score is %.1f against a "
                 "%.0f threshold" % (overall, pass_threshold)
-                + ("; %d weak shot(s) remain after %d revision(s) - the "
-                   "footage has nothing clearer" % (len(weak), revision_count)
-                   if weak else ""))
+            )
         elif revision_count >= max_revisions:
             verdict, summary = "ESCALATE", (
                 "the score is still %.1f after %d revision(s); the maximum "
                 "is %d, so this goes to a human rather than looping"
                 % (overall, revision_count, max_revisions))
+        elif (visual is not None and visual.reviewed and not weak
+              and not self._weak_opening(visual)):
+            # Every shot passed the review and the opening is clear. The old
+            # move here - "open on something livelier" - picks the opening by
+            # motion alone, and in build footage motion is hands (13 Dec: the
+            # Short fell from 63.6 to 58.1 doing it). Nothing is left that a
+            # re-cut can fix, so a person decides.
+            verdict, summary = "ESCALATE", (
+                "the score is %.1f against a %.0f threshold, but every shot "
+                "passed the visual review and the opening is clear: nothing "
+                "is left to re-cut automatically" % (overall, pass_threshold))
         else:
             verdict, summary = "REVISE", (
                 "the score is %.1f against a %.0f threshold"
@@ -135,6 +164,8 @@ class CriticAgent(Agent):
                         "(%s), so this score is from measurements only"
                         % not_looked_at)
 
+        if measurements_only:
+            summary += "; technical/motion mode only; visual review disabled"
         compared = None
         if previous is not None:
             delta = round(overall - previous.overall_score, 1)
@@ -153,12 +184,39 @@ class CriticAgent(Agent):
 
         request = None
         if verdict == "REVISE":
-            if blocking or overall < pass_threshold:
+            opening = (self._weak_opening(visual)
+                       if visual is not None and visual.reviewed else [])
+            if opening and not blocking and not mismatches and not weak:
+                # a looked-at opening that is unclear is re-cut by LOOKING
+                # again (shot check, hands counted), never by motion alone
+                request = self._with_replacements(
+                    None, attempt, opening, visual, previously_tried or [])
+                request = request.model_copy(update={
+                    "issue": ("the opening shot is not clear enough (%.0f/10, "
+                              "hands %s): re-cut it from another moment"
+                              % (opening[0]["score"],
+                                 "unknown" if opening[0].get("hands") is None
+                                 else "%.0f%%" % opening[0]["hands"]))})
+            elif blocking or (overall < pass_threshold and not mismatches and not weak):
                 request = self._revision_request(
                     attempt, creative, plan, clip_set, profile,
                     previously_tried or [])
             request = self._with_replacements(
                 request, attempt, weak, visual, previously_tried or [])
+            if mismatches:
+                bad = {s.index for s in mismatches}
+                omit = {s.beat_index for s in plan.segments if s.index in bad and s.beat_index}
+                for previous_try in previously_tried or []:
+                    omit.update((previous_try.get("constraints") or {}).get(
+                        "suppress_caption_beats", []))
+                if request is None:
+                    request = RevisionRequest(
+                        from_attempt=attempt, target_agent="editing_director",
+                        issue="Remove unsupported captions and re-check the selected action",
+                        severity="high", previously_tried=list(previously_tried or []))
+                request = request.model_copy(update={"constraints": {
+                    **request.constraints, "suppress_caption_beats": sorted(omit),
+                    "recheck_caption_shots": sorted(bad)}})
 
         decisions = [
             Decision(
@@ -173,16 +231,9 @@ class CriticAgent(Agent):
                 decided_by="measurement", confidence=1.0),
             Decision(
                 what="Creative coverage",
-                chose=("2 of 10 dimensions measured" if shots is not None
-                       else "1 of 10 dimensions measured"),
-                why=("the first-3-second hook is measured"
-                     + (", and the Visual Reviewer scored every shot for "
-                        "showing the subject" if shots is not None else
-                        " only")
-                     + ". Pacing, dead sections, visual variety, transition "
-                       "quality, animation, music sync, story coherence and "
-                       "payoff are not implemented and are reported as "
-                       "unreviewed rather than scored"),
+                chose=f"{sum(c.measured for c in creative)} of 10 dimensions measured",
+                why=("Measured: " + ", ".join(c.dimension for c in creative if c.measured)
+                     + ". Frame sampling cannot verify sound design or full-motion effects."),
                 decided_by="policy", confidence=1.0),
         ]
         if not_looked_at:
@@ -384,6 +435,19 @@ class CriticAgent(Agent):
             routes_to="editing_director", measured=True)
 
     @staticmethod
+    def _weak_opening(visual: VisualReview | None) -> list[dict]:
+        """The first shot as a weak window when the review found it unclear:
+        below 6/10, or 30% or more of the frame hands. [] otherwise."""
+        if visual is None or not visual.reviewed or not visual.shots:
+            return []
+        first = min(visual.shots, key=lambda s: s.index)
+        if first.score >= 6 and (first.hands is None or first.hands < 30):
+            return []
+        return [{"index": first.index, "clip_id": first.clip_id,
+                 "start": round(first.start, 2), "end": round(first.end, 2),
+                 "score": first.score, "hands": first.hands}]
+
+    @staticmethod
     def _weak_windows(visual: VisualReview | None) -> list[dict]:
         if visual is None or not visual.reviewed:
             return []
@@ -440,7 +504,14 @@ class CriticAgent(Agent):
         measured = [c for c in creative if c.measured]
         if not measured:
             return 0.0
-        return round(sum(c.score for c in measured) / len(measured), 1)
+        # A Short within the length budget earns no bonus for that alone.
+        items = [c for c in measured if c.dimension != "short_length"]
+        weight = sum(WEIGHTS.get(c.dimension, 1) for c in items)
+        if not weight:
+            return 0.0
+        base = sum(c.score * WEIGHTS.get(c.dimension, 1) for c in items) / weight
+        penalty = sum(100 - c.score for c in measured if c.dimension == "short_length")
+        return round(max(0, base - penalty), 1)
 
     # ------------------------------------------------------------ revision
 

@@ -165,6 +165,70 @@ def _hit(title, url, snippet, source, published=None, score=None
 
 # ------------------------------------------------------------- client
 
+def archive_hits(database, query, limit):
+    """Find archived channel examples without sending a query to a provider."""
+    import re
+    import sqlite3
+    from contextlib import closing
+
+    def terms(text):
+        words = re.findall(r"[a-z]{3,}", (text or "").lower())
+        ignore = {"alpha", "titans", "the", "and", "for", "trends", "popular",
+                  "videos", "video", "from", "with", "how", "this", "builds"}
+        return {"robot" if word.startswith("robot") else word.rstrip("s")
+                for word in words if word not in ignore}
+
+    keywords = terms(query)
+    ranked = {}
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True,
+                                     timeout=3)) as db:
+            records = db.execute("SELECT video_id,title,published_at,fetched_at "
+                                 "FROM raw_videos ORDER BY fetched_at DESC")
+            for video_id, title, published, fetched in records:
+                if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", video_id or ""):
+                    continue
+                common = terms(title) & keywords
+                if not common or video_id in ranked:
+                    continue
+                if "robot" in keywords and "robot" not in common:
+                    continue
+                hit = _hit(title, "https://www.youtube.com/watch?v=" + video_id,
+                           "Archived YouTube example, not a current trend: " + title,
+                           "youtube_archive", published,
+                           len(common) + int(bool(terms(title) & {
+                               "technic", "wedo", "mindstorm", "spike", "hub"})))
+                if hit:
+                    hit.retrieved_at = float(fetched)
+                    ranked[video_id] = hit
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        return SearchOutcome(query=query, provider="youtube_archive",
+                             error=f"Archive unavailable: {type(exc).__name__}")
+    hits = sorted(ranked.values(), key=lambda h: (h.score, h.published_at or ""),
+                  reverse=True)
+    return SearchOutcome(query=query, provider="youtube_archive", hits=hits[:limit])
+
+
+def for_subject(search, domain):
+    """The archived channel titles, only when asked for by name.
+
+    Opt-in (AT_SEARCH_PROVIDER=youtube_archive). On 13 Dec the archive held
+    no WeDo or education titles, and its generic robot titles steered a
+    Short's strategy toward "transforming mech robots". Without a live key
+    the honest default stays: insufficient signal, nothing invented.
+    """
+    from pathlib import Path
+    choice = (_env("AT_SEARCH_PROVIDER", "") or "").strip().lower()
+    if search.available() or choice != "youtube_archive":
+        return search
+    if not any(term in domain.lower() for term in ("lego", "robot")):
+        return search
+    database = Path(__file__).resolve().parents[3] / "data" / "research" / "research.db"
+    if not database.is_file():
+        return search
+    return ArchiveSearch(database)
+
+
 class SearchClient:
     """One query in, sanitised results out.
 
@@ -297,3 +361,13 @@ class SearchClient:
 
 __all__ = ["SearchClient", "SearchHit", "SearchOutcome", "PROVIDERS",
            "provider", "api_key", "max_results"]
+
+
+class ArchiveSearch(SearchClient):
+    def __init__(self, database):
+        self.database = database
+        super().__init__(lambda query, limit: archive_hits(database, query, limit))
+
+    def describe(self):
+        return {"enabled": True, "provider": "youtube_archive", "live": False,
+                "snapshot": self.database.stat().st_mtime_ns, "why_disabled": None}

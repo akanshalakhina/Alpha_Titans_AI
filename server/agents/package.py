@@ -140,6 +140,30 @@ def plan_windows(clips: list[tuple[Path, float]], n: int,
 # a different stage of the build because the windows do not overlap.
 FOCUS_S = 75.0
 MOTION_FPS = 2.0
+# Most motion in build footage is hands, so the liveliest stretch alone is
+# mostly hands. A share of each Short's footage is the steadiest stretch of
+# the same window instead, where the model may sit on its own; the shot
+# check still looks at it before anything is used. 0 restores the old cut.
+SHORT_CALM_SHARE = 0.33
+MIN_CALM_S = 10.0
+
+
+def calm_share() -> float:
+    try:
+        value = float(os.environ.get("AT_SHORT_CALM_SHARE", SHORT_CALM_SHARE))
+    except ValueError:
+        return SHORT_CALM_SHARE
+    return max(0.0, min(0.5, value))
+
+
+def _pieces_from(samples, chosen_idx, pieces):
+    """Contiguous runs of chosen sample indices, as clip pieces."""
+    out = []
+    for i in sorted({samples[j][0] for j in chosen_idx}):
+        ts = [samples[j][1] for j in chosen_idx if samples[j][0] == i]
+        out.append(Piece(pieces[i].clip, round(min(ts), 3),
+                         round(max(ts) + 1 / MOTION_FPS, 3)))
+    return out
 
 
 def motion_series(path: Path, fps: float = MOTION_FPS) -> list[float]:
@@ -155,10 +179,13 @@ def motion_series(path: Path, fps: float = MOTION_FPS) -> list[float]:
 
 
 def focus_windows(clips: list[tuple[Path, float]], windows: list[list[Piece]],
-                  motion=motion_series, focus: float = FOCUS_S
+                  motion=motion_series, focus: float = FOCUS_S,
+                  calm: float | None = None
                   ) -> tuple[list[list[Piece]], list[dict]]:
-    """Narrow each window to its liveliest `focus` seconds. Returns the new
-    windows and, per window, what was chosen and why."""
+    """Narrow each window to its liveliest stretch plus its steadiest one,
+    `focus` seconds in all. Returns the new windows and, per window, what
+    was chosen and why."""
+    share = calm_share() if calm is None else max(0.0, min(0.5, calm))
     series = {}
     out, notes = [], []
     for pieces in windows:
@@ -182,25 +209,69 @@ def focus_windows(clips: list[tuple[Path, float]], windows: list[list[Piece]],
             notes.append({"kept": "whole window (no motion data)",
                           "seconds": round(span, 1)})
             continue
-        run = sum(y for _, _, y in samples[:width])
+        calm_w = int(width * share)
+        if calm_w < MIN_CALM_S * MOTION_FPS:
+            calm_w = 0
+        lively_w = width - calm_w
+        run = sum(y for _, _, y in samples[:lively_w])
         best, best_at = run, 0
-        for j in range(width, len(samples)):
-            run += samples[j][2] - samples[j - width][2]
+        for j in range(lively_w, len(samples)):
+            run += samples[j][2] - samples[j - lively_w][2]
             if run > best:
-                best, best_at = run, j - width + 1
-        chosen = samples[best_at:best_at + width]
-        new = []
-        for i in sorted({c[0] for c in chosen}):
-            ts = [t for pi, t, _ in chosen if pi == i]
-            new.append(Piece(pieces[i].clip, round(min(ts), 3),
-                             round(max(ts) + 1 / MOTION_FPS, 3)))
-        out.append(new)
-        notes.append({"kept": f"the liveliest {focus:.0f}s of "
-                              f"{span:.0f}s",
-                      "mean_motion": round(best / width, 1),
-                      "window_mean_motion": round(
-                          sum(y for *_, y in samples) / len(samples), 1)})
+                best, best_at = run, j - lively_w + 1
+        chosen = list(range(best_at, best_at + lively_w))
+        note = {"kept": f"the liveliest {lively_w / MOTION_FPS:.0f}s of "
+                        f"{span:.0f}s",
+                "mean_motion": round(best / lively_w, 1),
+                "window_mean_motion": round(
+                    sum(y for *_, y in samples) / len(samples), 1)}
+        if calm_w:
+            # the steadiest stretch outside the lively one: mean motion plus
+            # a share of its peak, so a hand passing through does not count
+            # as steady
+            ys = [y for _, _, y in samples]
+            lively_piece = max(
+                {samples[k][0] for k in range(best_at, best_at + lively_w)},
+                key=lambda p: sum(1 for k in range(best_at, best_at + lively_w)
+                                  if samples[k][0] == p))
+            calm_key, calm_at = None, None
+            for j in range(0, len(samples) - calm_w + 1):
+                if j + calm_w > best_at and j < best_at + lively_w:
+                    continue
+                piece = samples[j][0]
+                if samples[j + calm_w - 1][0] != piece:
+                    continue                      # one clip, not a seam
+                part = ys[j:j + calm_w]
+                value = sum(part) / calm_w + 0.25 * max(part)
+                # Prefer ANOTHER clip than the busy stretch, and a later one:
+                # the build is shown being made in one place and finished in
+                # another, usually last (13 Dec: the finished plane was the
+                # day's last clip and no Short had it). Then the steadiest.
+                key = (piece == lively_piece, -piece, value)
+                if calm_key is None or key < calm_key:
+                    calm_key, calm_at = key, j
+            if calm_at is not None:
+                chosen += list(range(calm_at, calm_at + calm_w))
+                note["kept"] += f" and its steadiest {calm_w / MOTION_FPS:.0f}s"
+                note["calm_mean_motion"] = round(
+                    sum(ys[calm_at:calm_at + calm_w]) / calm_w, 1)
+        out.append(_pieces_from_runs(samples, sorted(chosen), pieces))
+        notes.append(note)
     return out, notes
+
+
+def _pieces_from_runs(samples, chosen, pieces):
+    """Chosen sample indices (sorted) as clip pieces, one per contiguous run
+    inside a clip, in timeline order."""
+    out, run = [], []
+    for j in chosen:
+        if run and (j != run[-1] + 1 or samples[j][0] != samples[run[-1]][0]):
+            out.extend(_pieces_from(samples, run, pieces))
+            run = []
+        run.append(j)
+    if run:
+        out.extend(_pieces_from(samples, run, pieces))
+    return out
 
 
 def cut_window(pieces: list[Piece], dest: Path) -> list[Path]:

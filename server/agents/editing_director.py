@@ -94,10 +94,20 @@ BATCH FACTS
 {strategy}{learned}{constraints}
 YOUR TASK
 Choose which clips to use, what order they run in, and roughly how long each
-should be on screen. Open on whatever will hold a viewer.
+should be on screen. Show the finished build in action first when available. Then show distinct
+steps in build order, ending with the strongest actual demonstration. Do not
+add repeated actions just to fill a long target; a tighter story is better.
 
 RULES
 - Use ONLY these exact clip ids: {names}
+- For a numbered story, give the matching beat_index on each shot: one shot
+  per beat, in story order, with its exact clip. Omit unsupported
+  steps. End on the clearest real result, not hands or a partial component.
+  Do NOT claim a motor runs or a connection is made without visible evidence.
+- Hands are expected while something is assembled, but the model is the
+  subject of every shot. Alternate assembly steps with clean views of the
+  model, never plan more than two hand-assembly shots in a row, and use a
+  clean view of the model for the opening and the ending where one exists.
 - A clip MAY be used more than once, as separate moments from it.
   Each use must be a different part of the clip showing something
   new - never the same action twice. A long clip usually has two or
@@ -120,7 +130,7 @@ Reply with ONLY a JSON object, no prose around it:
   "strategy": "<one sentence on the approach you took>",
   "opening_rationale": "<why the first clip opens>",
   "segments": [
-    {{"clip_id": "<exact id>", "target_seconds": <number>, "reason": "<why this clip, here, for this long>"}}
+    {{"beat_index": 1, "clip_id": "<exact id>", "target_seconds": <number>, "reason": "<why this clip, here, for this long>"}}
   ],
   "rejected": [
     {{"clip_id": "<exact id>", "why": "<why it is not in the cut>"}}
@@ -162,7 +172,10 @@ class EditingDirectorAgent(Agent):
         started = time.time()
         constraints = dict(revision_request.constraints) if revision_request else {}
 
+        story_first = (clip_set.canvas[0] > clip_set.canvas[1]
+                       and (clip_set.target_seconds or 0) >= 60)
         inputs_hash = self.hash_inputs(
+            "beat-aligned-v2", story_first, ctx.job.settings.framing,
             # a finding approved since the last plan is a different input
             _learned(ctx),
             [c.clip_id for c in clip_set.clips],
@@ -181,7 +194,7 @@ class EditingDirectorAgent(Agent):
             # order the story is TOLD in changes which clip opens and what
             # follows it, so a changed story must not reuse the old plan
             (story.logline, tuple(story.clip_order),
-             tuple((b.role, b.clip_id) for b in story.beats))
+             tuple((b.index, b.role, b.clip_id, b.moment_ref, b.narrative) for b in story.beats))
             if story else None,
             # narration changes how much screen time a beat needs to
             # carry its words, so a rewritten script is a different
@@ -241,7 +254,7 @@ class EditingDirectorAgent(Agent):
             segments, notes = self._segments_from_proposal(
                 span, clip_set, proposal, constraints,
                 screen=self._shot_screen(ctx, span, clip_set, story),
-                hook=self._hook_moment(story, vision))
+                hook=self._hook_moment(story, vision), story=story, vision=vision)
             if not segments:
                 reject_reason = ("nothing was left to cut from the clips the "
                                  "model named - each was unusable, already "
@@ -309,7 +322,8 @@ class EditingDirectorAgent(Agent):
         segments, length_notes = ST.top_up_to_target(
             clip_set, segments, clip_set.target_seconds,
             avoid=rejected_windows(constraints), max_shot=cap,
-            screen=self._top_up_screen(ctx, span, clip_set, story))
+            screen=self._top_up_screen(ctx, span, clip_set, story),
+            story_first=story_first)
         notes = list(notes) + length_notes
         for line in length_notes:
             ctx.emit(f"plan: {line}")
@@ -342,7 +356,19 @@ class EditingDirectorAgent(Agent):
             span.note(n)
 
         # ---- 4b. captions, onto whichever segments show their clips -------
-        segments, placed, unplaced = self._apply_captions(segments, caption)
+        segments, placed, unplaced = self._apply_captions(
+            segments, caption, strict=bool(story and story.beats))
+        from .tools.shot_check import review_selection
+        segments = self._renumber(review_selection(
+            ctx, span, clip_set, segments, constraints))
+        if caption is not None:
+            placed = [(s.index, line.model_copy(update={"text": s.caption}))
+                      for s in segments if s.caption for line in caption.lines
+                      if line.clip_id == s.clip_id and
+                      (s.beat_index == line.beat_index or
+                       (s.beat_index is None and s.caption == line.text))]
+            used_lines = {line.index for _, line in placed}
+            unplaced = [line for line in caption.lines if line.index not in used_lines]
 
         # ---- 5. validate, or fall back ------------------------------------
         xfade = ctx.job.settings.transition_duration
@@ -375,8 +401,8 @@ class EditingDirectorAgent(Agent):
                 ST.deterministic_plan, ctx.job.build_dir, clip_set,
                 clip_set.target_seconds, "hook", ctx.emit,
                 pool=ctx.pool, job_id=ctx.job.job_id))
-            segments, placed, unplaced = self._apply_captions(segments,
-                                                              caption)
+            segments, placed, unplaced = self._apply_captions(
+                segments, caption, strict=bool(story and story.beats))
             plan = EditPlan(
                 segments=segments,
                 total_duration=ST.total_with_crossfades(
@@ -806,8 +832,8 @@ class EditingDirectorAgent(Agent):
         # director is only that a segment carries words a viewer must read.
         cptext = ""
         if caption is not None and caption.lines:
-            c_rows = ["    %-28s \"%s\" (%d words)"
-                      % (ln.clip_id, ln.text, len(ln.text.split()))
+            c_rows = ['    beat %d: %-28s "%s" (%d words)'
+                      % (ln.beat_index, ln.clip_id, ln.text, len(ln.text.split()))
                       for ln in caption.lines]
             cptext = ("\nTHE CAPTIONS\n" + "\n".join(c_rows)
                       + "\n  Each is shown for the whole of that clip's "
@@ -891,10 +917,10 @@ class EditingDirectorAgent(Agent):
             return None
         about = story.logline if story is not None else ""
 
-        def screen(clip, wanted, taken, purpose):
+        def screen(clip, wanted, taken, purpose, include=None):
             return SC.choose(ctx.llm, span, clip, wanted, taken, purpose,
                              tuple(clip_set.canvas),
-                             ctx.job.settings.framing, about)
+                             ctx.job.settings.framing, about, include=include)
         return screen
 
     @staticmethod
@@ -1029,7 +1055,7 @@ class EditingDirectorAgent(Agent):
 
     def _segments_from_proposal(self, span: TraceSpan,
                                 clip_set: ClipAnalysisSet, proposal: dict,
-                                constraints: dict, screen=None, hook=None
+                                constraints: dict, screen=None, hook=None, story=None, vision=None
                                 ) -> tuple[list[Segment], list[str]]:
         """Turn validated intentions into exact frames, deterministically.
 
@@ -1052,7 +1078,9 @@ class EditingDirectorAgent(Agent):
         for w in rejected_windows(constraints):
             used.setdefault(w[0], []).append((w[1], w[2]))
 
-        for i, s in enumerate(proposal["segments"]):
+        from .tools.shot_check import ordered_proposal
+        planned = ordered_proposal(proposal["segments"], story)
+        for i, (s, beat) in enumerate(planned):
             clip = clip_set.by_id(s["clip_id"])
             if clip is None or not clip.usability.usable:
                 notes.append(f"{s['clip_id']}: dropped - the analysis marked "
@@ -1065,6 +1093,24 @@ class EditingDirectorAgent(Agent):
                       requested_length=round(want, 2),
                       already_used=len(taken))
             picked = None
+            purpose = beat.narrative if beat is not None else str(s.get("reason", ""))
+            if beat is not None and beat.moment_ref is not None and vision is not None and i:
+                vc = vision.for_clip(clip.clip_id)
+                moments = vc.interesting_moments if vc else []
+                if 0 <= beat.moment_ref < len(moments):
+                    at = float(moments[beat.moment_ref].at)
+                    # Vision's times are approximate. Prefer a screened window
+                    # near the referenced action, not arbitrary high motion.
+                    radius = max(want * 1.5, 4.0)
+                    lo = max(0, at - radius)
+                    hi = min(clip.technical.duration, at + radius)
+                    limits = [(0.0, lo), (hi, clip.technical.duration)]
+                    near = self._anchored_opening(clip, want, at, taken)
+                    if screen is not None:
+                        picked = screen(clip, want, taken + limits, purpose,
+                                        include=[near[:3]] if near else None)
+                    if picked is None:
+                        picked = near
             # The opening goes to the hook moment when the first cut is on
             # the hook's clip and no revision has rules for the opening -
             # a revision that demands a livelier opening owns that choice.
@@ -1088,7 +1134,8 @@ class EditingDirectorAgent(Agent):
                         outside = [(0.0, lo)] if lo > 0 else []
                         outside += [(hi, dur)] if hi < dur else []
                         picked = screen(clip, want, taken + outside,
-                                        str(s.get("reason", "")))
+                                        str(s.get("reason", "")),
+                                        include=[anchored[:3]])
                     if picked is None:
                         picked = anchored
                     span.tool("select.hook_opening", clip=clip.clip_id,
@@ -1096,8 +1143,7 @@ class EditingDirectorAgent(Agent):
                               looked=screen is not None)
             if (picked is None and screen is not None
                     and not (i == 0 and min_open is not None)):
-                picked = screen(clip, want, taken,
-                                str(s.get("reason", "")))
+                picked = screen(clip, want, taken, purpose)
             if picked is not None:
                 start, end, score, wnotes = picked
             else:
@@ -1116,7 +1162,7 @@ class EditingDirectorAgent(Agent):
                 index=len(segments) + 1, clip_id=clip.clip_id,
                 start=start, end=end, duration=round(end - start, 2),
                 score=score, orientation=clip.technical.orientation,
-                caption="",
+                caption="", beat_index=beat.index if beat is not None else None,
                 reason=str(s.get("reason", ""))[:200] or
                        "highest-scoring window of the requested length",
             ))
@@ -1236,29 +1282,34 @@ class EditingDirectorAgent(Agent):
 
     @staticmethod
     def _move_to_front(segments: list[Segment], clip_id: str) -> list[Segment]:
-        head = [s for s in segments if s.clip_id == clip_id]
-        tail = [s for s in segments if s.clip_id != clip_id]
-        return head + tail
+        # A length insert may sort ahead of the planned shot in source time.
+        # Promote the director's shot, leaving the other story beats in order.
+        out = list(segments)
+        matches = [i for i, shot in enumerate(out) if shot.clip_id == clip_id]
+        if matches:
+            preferred = next((i for i in matches
+                              if not out[i].reason.startswith("added to reach")),
+                             matches[0])
+            out.insert(0, out.pop(preferred))
+        return out
 
     @staticmethod
-    def _apply_captions(segments: list[Segment], caption: Caption | None
+    def _apply_captions(segments: list[Segment], caption: Caption | None, strict=False
                         ) -> tuple[list[Segment], list, list]:
-        """Put each caption on the segment showing the clip its beat names.
-
-        The plan uses a clip at most once, so a clip gets the FIRST caption in
-        story order whose beat shows it, and each caption lands at most once.
-        One whose clip is not in the cut is returned as unplaced rather than
-        moved onto footage its beat never anchored. The text is copied, never
-        edited: it was validated verbatim upstream.
-        """
+        """Bind to the exact story beat. Legacy plans have no beat IDs."""
+        strict = strict or any(s.beat_index is not None for s in segments)
         if caption is None or not caption.lines:
             return segments, [], []
         used: set[int] = set()
         placed = []
         out = []
         for s in segments:
+            if s.reason.startswith("added to reach"):
+                out.append(s)
+                continue
             line = next((ln for ln in caption.lines
-                         if ln.clip_id == s.clip_id and ln.index not in used),
+                         if ln.clip_id == s.clip_id and ln.index not in used
+                         and (not strict or ln.beat_index == s.beat_index)),
                         None)
             if line is None:
                 out.append(s)

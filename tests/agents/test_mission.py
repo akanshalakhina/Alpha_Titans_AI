@@ -517,3 +517,31 @@ def test_the_page_assets_exist_and_use_no_innerhtml():
         assert (web / name).exists(), name
     js = (web / "mission.js").read_text(encoding="utf-8")
     assert "innerHTML" not in js and "insertAdjacentHTML" not in js
+
+
+def test_steps_are_found_beside_the_canonical_video_not_the_attempt(tmp_path):
+    """A render's video_path is its archive, <build>/attempts/attempt_NN.mp4.
+    Reading that folder hid every package step (13 Dec: footage report,
+    creative brief, sound effects... all shown as not run)."""
+    from agents import teams as T
+    build = tmp_path / "day-long"
+    (build / "attempts").mkdir(parents=True)
+    (build / "attempts" / "attempt_02.mp4").write_bytes(b"x")
+    (build / "ALPHA_TITANS_horizontal.mp4").write_bytes(b"x")
+    (build / "footage_report.md").write_text("r")
+    (build / "_composition_sfx_fx_only.wav").write_bytes(b"w")
+    payload = {"video_path": str(build / "attempts" / "attempt_02.mp4"),
+               "canonical_path": str(build / "ALPHA_TITANS_horizontal.mp4")}
+    store = FakeStore(RenderResult={"payload": payload})
+    got_build, pkg = mission._dirs(store, "day-long")
+    assert got_build == build and pkg == tmp_path / "day"
+    steps = {w.key: w for t in T.TEAMS for w in t.workers}
+    assert mission._step_output(steps["footage_report"], got_build, pkg)
+    assert mission._step_output(steps["sound_design"], got_build, pkg)
+    # the branded copy of an earlier attempt that shipped sits in attempts/
+    assert not mission._step_output(steps["brand_package"], got_build, pkg)
+    (build / "attempts" / "attempt_01_branded.mp4").write_bytes(b"b")
+    assert mission._step_output(steps["brand_package"], got_build, pkg)
+    # an older artifact with no canonical path still resolves the folder
+    older = FakeStore(RenderResult={"payload": {"video_path": payload["video_path"]}})
+    assert mission._dirs(older, "day-long")[0] == build

@@ -779,6 +779,20 @@ class LLMClient:
             err += " (" + "; ".join(spent) + ")"
         return LLMReply(text="", error=err)
 
+    def compose_json(self, prompt: str):
+        """An original composition must not silently switch model providers."""
+        if self._transport is not None:
+            return self.complete_json(prompt, max_tokens=2200)
+        profile = claude_fallback()
+        if not profile and (provider() != "anthropic" or not api_key()):
+            return None, LLMReply(text="", error="Claude unavailable")
+        if not profile:
+            profile = {"provider": "anthropic", "key": api_key(),
+                       "model": model(), "base_url": base_url()}
+        reply = self._complete_live(prompt, 2200, None, 1, None, True,
+                                    profile=profile)
+        return (_repair.parse(reply.text)[0] if reply.ok else None), reply
+
     def complete_json(self, prompt: str, max_tokens: int = 1600,
                       images: list[str] | None = None,
                       retries: int | None = None,

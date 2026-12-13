@@ -217,7 +217,7 @@ def test_each_short_takes_the_liveliest_part_of_its_window():
         busy[k] = 40.0
     fake = lambda p: busy
     out, notes = PK.focus_windows([(clip, 600.0)], windows, motion=fake,
-                                  focus=60.0)
+                                  focus=60.0, calm=0.0)   # liveliest only
     mid = out[1]                                        # window 200-400s
     assert len(mid) == 1 and 250 <= mid[0].start <= 271
     assert mid[0].end - mid[0].start == pytest.approx(60.0, abs=0.6)

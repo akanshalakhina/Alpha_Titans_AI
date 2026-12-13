@@ -176,10 +176,17 @@ def _dirs(store, job_id: str) -> tuple[Path | None, Path | None]:
     store recorded. (None, None) when nothing was rendered here yet."""
     a = _art(store, job_id, "RenderResult") if store is not None else None
     p = (a or {}).get("payload")
-    path = p.get("video_path") if isinstance(p, dict) else None
+    if not isinstance(p, dict):
+        return None, None
+    # `video_path` is the per-attempt archive (<build>/attempts/attempt_NN.mp4);
+    # the canonical file sits in the build folder itself. Reading the archive's
+    # folder made every package step look "not run" on the screen.
+    path = p.get("canonical_path") or p.get("video_path")
     if not path:
         return None, None
     build = Path(path).parent
+    if build.name == "attempts":
+        build = build.parent
     import re
     pkg = re.sub(r"-(long|s\d+)$", "", job_id)
     return build, (build.parent / pkg if pkg != job_id else None)
@@ -196,7 +203,13 @@ def _step_output(w: T.Worker, build: Path | None,
             "repo": Path(__file__).resolve().parent}.get(where)
     if base is None:
         return False
-    hits = list(base.glob(name)) if "*" in name else [base / name]
+    bases = [base]
+    if where == "item" and (base / "attempts").is_dir():
+        # an escalation can ship an earlier attempt from attempts/, and the
+        # branded copy is written beside the file that shipped
+        bases.append(base / "attempts")
+    hits = [h for b in bases
+            for h in (list(b.glob(name)) if "*" in name else [b / name])]
     hits = [h for h in hits if h.exists()]
     if not hits:
         return False

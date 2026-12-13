@@ -247,7 +247,7 @@ POLICIES = {
     "caption": NodePolicy(attempts=2, backoff_s=1.0, timeout_s=300),
     "editing_director": NodePolicy(attempts=2, backoff_s=1.0, timeout_s=300),
     "render": NodePolicy(attempts=2, backoff_s=3.0, timeout_s=3600),
-    "visual_review": NodePolicy(attempts=1, timeout_s=300),
+    "visual_review": NodePolicy(attempts=1, timeout_s=900),
     "critic": NodePolicy(attempts=2, backoff_s=1.0, timeout_s=900),
     "thumbnail": NodePolicy(attempts=2, backoff_s=1.0, timeout_s=300),
     "title": NodePolicy(attempts=2, backoff_s=1.0, timeout_s=300),
@@ -1029,6 +1029,9 @@ def node_critic(state: GraphState) -> dict:
              if a.artifact_id == want), None)
         if visual_art is not None and visual_art.payload.attempt == attempt:
             visual = visual_art.payload
+    if visual is None and state.get("visual_review_failed"):
+        visual = VisualReview(attempt=attempt, reviewed=False,
+                              summary="not reviewed: visual review node failed")
 
     holder: dict[str, Any] = {}
 
@@ -1073,6 +1076,9 @@ def node_critic(state: GraphState) -> dict:
 
     out: dict = {"critic_id": art.artifact_id, "verdict": result.verdict,
                  "history": history}
+    if (result.verdict == "ESCALATE"
+            and state.get("revision_count", 0) < state.get("max_revisions", 2)):
+        out["error"] = result.summary      # why it stopped before the limit
 
     if result.verdict == "REVISE" and request is not None:
         tried = list(state.get("previously_tried", []))

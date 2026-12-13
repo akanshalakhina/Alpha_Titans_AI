@@ -1533,6 +1533,8 @@ class Segment(BaseModel):
     orientation: Literal["vertical", "horizontal"]
     caption: str = ""
     reason: str = ""
+    beat_index: int | None = Field(default=None, ge=1)
+    subject_crop: tuple[int, int, int, int] | None = None
 
     @field_validator("caption", mode="before")
     @classmethod
@@ -1573,6 +1575,7 @@ class Segment(BaseModel):
         return content_hash({
             "clip": self.clip_id, "start": round(self.start, 3),
             "end": round(self.end, 3), "caption": self.caption,
+            "subject_crop": self.subject_crop, "beat": self.beat_index,
         })
 
 
@@ -1645,6 +1648,9 @@ class SegmentRenderSpec(BaseModel):
     caption: str
     orientation: Literal["vertical", "horizontal"]
     cache_key: str
+    subject_crop: tuple[int, int, int, int] | None = None
+    # set when the shot is a story beat whose exact window was looked at
+    beat_index: int | None = None
     # why the editor chose it; read by the finish step to find the reveal
     reason: str = ""
     # Graphics over this segment, already resolved from beats. Empty is
@@ -1788,6 +1794,7 @@ class RenderResult(BaseModel):
     mood: Mood | None = None
     keep_audio: KeepAudio = "none"
     audio_track: str | None = None      # the wav music_stage actually made
+    beat_error_s: float | None = None
 
     @property
     def wanted_audio(self) -> bool:
@@ -1867,6 +1874,9 @@ class ShotReview(BaseModel):
     caption: str = ""
     caption_ok: bool | None = None        # None => no caption, or not judged
     problem: str = ""
+    # share of the frame covered by hands or arms, 0-100; None when the
+    # reviewer did not say (older reviews, or an answer without it)
+    hands: float | None = Field(default=None, ge=0.0, le=100.0)
 
 
 class VisualReview(BaseModel):
@@ -1882,6 +1892,7 @@ class VisualReview(BaseModel):
     reviewed: bool
     shots: list[ShotReview] = Field(default_factory=list)
     weak: list[int] = Field(default_factory=list)       # shot indices
+    ratings: dict[str, float] = Field(default_factory=dict)
     weak_below: float = 4.0
     mean_score: float | None = None
     summary: str = ""

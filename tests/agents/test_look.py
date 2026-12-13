@@ -163,3 +163,14 @@ def test_the_glimpse_comes_from_the_shot_the_editor_called_the_reveal():
     segs[1]["reason"] = "Closing reveal: full robot in action"
     g = L.glimpse(segs)
     assert g["from_shot"] == 2 and segs[0]["clip"] == "r.mov"
+
+
+
+def test_a_looked_at_story_shot_is_never_stretched_into_unchecked_footage():
+    segs = [{"index": i, "clip": "a.mov", "start": 10.0 * i, "end": 10.0 * i + 6.0}
+            for i in range(1, 6)]
+    free = L.timelapse(segs, {"a.mov": 100.0})
+    assert free, "an unchecked middle shot may still be sped up"
+    for s in segs:
+        s["checked"] = True
+    assert L.timelapse(segs, {"a.mov": 100.0}) == {}

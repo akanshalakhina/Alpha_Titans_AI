@@ -202,7 +202,7 @@ TEAMS: tuple[Team, ...] = (
                    "Brick clicks, whooshes on cuts and a hit on the reveal, "
                    "mixed under the music.",
                    step="tools.sfx_tools.apply",
-                   output="item:_agent_score_sfx_fx_only.wav"),
+                   output="item:*_sfx_fx_only.wav"),
              _built("voiceover", "Voiceover",
                     "Writes what is said over the story (off for a faceless "
                     "channel)."),

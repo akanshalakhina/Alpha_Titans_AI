@@ -531,7 +531,7 @@ def test_the_shot_check_looks_around_the_hook_and_its_pick_is_used():
     _clip, cs = _quiet_then_busy()
     calls = []
 
-    def screen(clip, want, taken, purpose):
+    def screen(clip, want, taken, purpose, include=None):
         calls.append(list(taken))
         # the opening is the first call; later cuts get the usual search
         return (41.0, 45.0, 3.0, ["looked"]) if len(calls) == 1 else None
@@ -546,6 +546,6 @@ def test_the_shot_check_looks_around_the_hook_and_its_pick_is_used():
 def test_when_the_shot_check_cannot_decide_the_anchored_start_is_used():
     _clip, cs = _quiet_then_busy()
     segs, _ = EditingDirectorAgent()._segments_from_proposal(
-        _Span(), cs, PROPOSAL, {}, screen=lambda *a: None,
+        _Span(), cs, PROPOSAL, {}, screen=lambda *a, **k: None,
         hook=("a.mp4", 40.0, "x"))
     assert segs[0].start == 39.5

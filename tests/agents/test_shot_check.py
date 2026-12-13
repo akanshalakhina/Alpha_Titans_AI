@@ -158,6 +158,7 @@ def test_the_best_looking_candidate_wins_over_the_busiest(monkeypatch):
     clip, span = busy_clip(), Span()
     cands = ST.top_windows(clip, 6.0, k=4)
     monkeypatch.setattr(SC, "CANDIDATES", 4)
+    monkeypatch.setattr(SC, "CALM_CANDIDATES", 0)   # busy candidates only
     cands = ST.top_windows(clip, 6.0, k=4, spread=clip.technical.duration / 8)
     got = SC.choose(Seer([2, 3, 9, 4]), span, clip, 6.0, [], "the gears",
                     (1920, 1080), "fill")
@@ -177,6 +178,7 @@ def test_no_answer_falls_back_to_the_busiest_window(monkeypatch):
 def test_the_model_is_told_what_the_shot_should_show(monkeypatch):
     _frames(monkeypatch)
     monkeypatch.setattr(SC, "CANDIDATES", 4)
+    monkeypatch.setattr(SC, "CALM_CANDIDATES", 0)   # busy candidates only
     seer = Seer([5, 5, 5, 5])
     SC.choose(seer, Span(), busy_clip(), 6.0, [], "the red gear turning",
               (1920, 1080), "fill", about="a motorised build")

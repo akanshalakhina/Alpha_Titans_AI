@@ -20,7 +20,7 @@ and check what only a whole run can show:
 
 Three runs are checked: the real production replayed from the Stage 2
 cassette (it escalated after two re-cuts), and two short runs with a model
-that answers nothing usable - one forced to pass, one forced to escalate.
+that falls back except for visual review in both threshold tests.
 
 Skipped as a whole when CheckAgent is not installed.
 """
@@ -41,7 +41,7 @@ from checkagent.replay.cassette import Cassette  # noqa: E402
 from agents.artifacts import JobSettings  # noqa: E402
 from agents.render_pool import MediaPool  # noqa: E402
 from agents.runner import make_job, run_job  # noqa: E402
-from agents.tools.llm_tools import LLMClient  # noqa: E402
+from agents.tools.llm_tools import LLMClient, LLMReply  # noqa: E402
 from agents.trace import shared_tracer  # noqa: E402
 
 from _checkagent_bridge import (Replay, graph_edges, transport_from,  # noqa: E402
@@ -131,13 +131,19 @@ def runs(tmp_path_factory, lively_clip, calm_clip):
                     pool.close()
             out["replayed"] = Run("replayed", job, final, replay)
 
-        # a model that answers nothing usable: every agent takes its own
-        # fallback, so the path is decided by the threshold alone
+        # A missing visual review is now a hard gate, even at threshold zero.
+        # Supply scores on both paths so these tests isolate threshold routing.
         for name, threshold in (("passing", 0.0), ("escalating", 101.0)):
             root = tmp_path_factory.mktemp(name)
             job = _fresh_job(root, lively_clip, calm_clip, f"wf{name}")
-            llm = LLMClient(transport=transport_from(
-                MockLLM(default_response="{}")))
+            fallback = transport_from(MockLLM(default_response="{}"))
+
+            def respond(prompt, max_tokens, images=None):
+                if images and "reviewing a finished" in prompt:
+                    return LLMReply(text=json.dumps({"shots": [9] * len(images)}))
+                return fallback(prompt, max_tokens, images)
+
+            llm = LLMClient(transport=respond)
             pool = MediaPool(max_workers=2, name=f"wf-{name}")
             try:
                 final = run_job(job, llm=llm, pool=pool, root=root,
@@ -242,7 +248,11 @@ def test_the_expected_path_for_each_run(runs):
             # stopped early by the anti-oscillation guard: the critique
             # asked for a fix already tried, so another lap would only burn
             # a render to reach the same place - and the run says so
-            assert "already tried" in (e.final.get("error") or ""), e.final
+            # or stopped because every shot passed the review and nothing
+            # was left that a re-cut could fix
+            reason = e.final.get("error") or ""
+            assert ("already tried" in reason
+                    or "nothing is left to re-cut" in reason), e.final
     if "replayed" in runs:
         assert runs["replayed"].final["status"] == \
             json.loads(R.EXPECT.read_text(encoding="utf-8"))["status"]

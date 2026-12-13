@@ -19,6 +19,7 @@ enforced before `cut` runs.
 from __future__ import annotations
 
 import contextlib
+import os
 import shutil
 import time
 from pathlib import Path
@@ -126,15 +127,36 @@ class RenderingAgent(Agent):
         span.tool("extras.music_stage", stage="music",
                   music_source=spec.music_source, mood=spec.mood,
                   keep_audio=spec.keep_audio)
+        composition = None
+        reply = None
+        provider = os.getenv("AT_MUSIC_PROVIDER", "").strip().lower()
+        if (music and spec.music_source == "generate" and provider == "claude-midi"
+                and ctx.llm.available()):
+            from .tools import composer as midi_composer
+            try:
+                _, marks = RT._cut_shape(spec)
+                composition, reply = midi_composer.request(
+                    ctx.llm, spec, music, marks, ctx.emit, span)
+            except (ValueError, TypeError, AttributeError, OSError) as exc:
+                span.note(f"No usable MIDI composition: {type(exc).__name__}")
         with _outputs_root(job.build_dir):
-            # the whole Music artifact, not just its mood: the tempo, the
-            # energy arc and the section plan all choose engine settings
-            audio = ctx.pool.run(RT.run_music, job.job_id, spec, ctx.emit,
-                                 music)
+            args = (music,) if composition is None else (music, composition)
+            audio = ctx.pool.run(RT.run_music, job.job_id, spec, ctx.emit, *args)
         track = (audio or {}).get("track")
         score_plan = (audio or {}).get("score_plan") or {}
         composer = None
-        if score_plan.get("provider") == "lyria" and not score_plan.get("error"):
+        if (provider == "claude-midi" and spec.music_source == "generate"
+                and not (score_plan.get("provider") == "claude-midi"
+                         and score_plan.get("engine"))):
+            warnings.append("Claude music unavailable for this cut; the "
+                            "built-in score was used instead")
+            ctx.emit("warning: " + warnings[-1])
+        if score_plan.get("provider") == "claude-midi":
+            composer = "Claude MIDI / " + score_plan["engine"]
+            span.tool("music.midi", engine=score_plan["engine"],
+                      lead=score_plan["lead"], cues=score_plan["cues"],
+                      bpm=score_plan["bpm"])
+        elif score_plan.get("provider") == "lyria" and not score_plan.get("error"):
             composer = score_plan.get("model") or "lyria"
             span.tool("music.lyria", model=composer, bpm=score_plan.get("bpm"),
                       key=score_plan.get("key"),
@@ -240,6 +262,8 @@ class RenderingAgent(Agent):
             technical=technical, segments=seg_info,
             music_source=spec.music_source, mood=spec.mood,
             keep_audio=spec.keep_audio, audio_track=track,
+            beat_error_s=(score_plan.get("beat_error_s") if track and
+                          len(spec.segments) > 1 and not score_plan.get("error") else None),
             wall_s=round(time.time() - started, 2), warnings=warnings)
 
         ctx.emit("rendered attempt %d: %s  %.2fs  %sx%s  frames=%s"
@@ -249,7 +273,10 @@ class RenderingAgent(Agent):
         return self.wrap(ctx, result, revision=revision,
                          inputs_hash=inputs_hash, span=span,
                          decisions=decisions, confidence=1.0,
-                         cost=Cost(wall_s=result.wall_s))
+                         cost=Cost(wall_s=result.wall_s,
+                                   tokens_in=reply.tokens_in if reply else 0,
+                                   tokens_out=reply.tokens_out if reply else 0,
+                                   usd=reply.usd if reply else 0.0))
 
 
 __all__ = ["RenderingAgent"]

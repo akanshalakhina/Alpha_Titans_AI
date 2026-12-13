@@ -106,6 +106,7 @@ def compile_render_spec(job_id: str, build_dir: str, src_dir: str,
                 index=s.index, clip_id=s.clip_id, start=s.start, end=s.end,
                 duration=s.duration, caption=s.caption,
                 orientation=s.orientation, cache_key=s.cache_key(),
+                subject_crop=s.subject_crop, beat_index=s.beat_index,
                 reason=s.reason or "",
                 overlays=by_segment.get(s.index, []),
             )
@@ -151,6 +152,12 @@ def _overlays_by_segment(plan: EditPlan,
     out: dict[int, list] = {}
     taken: dict[str, int] = {}
     for d in sorted(wanted, key=lambda d: (d.beat_index, d.index)):
+        if any(s.beat_index is not None for s in plan.segments):
+            match = next((s for s in plan.segments if s.clip_id == d.clip_id
+                          and s.beat_index == d.beat_index and s.index not in out), None)
+            if match is not None:
+                out[match.index] = [d.overlay]
+            continue
         shots = [s.index for s in plan.segments if s.clip_id == d.clip_id]
         n = taken.get(d.clip_id, 0)
         while n < len(shots) and shots[n] in out:
@@ -194,6 +201,10 @@ def project_manifest(spec: RenderSpec) -> dict:
             # frame, and the finished video did not read as one piece.
             "orientation": (spec.canvas_orientation if spec.framing == "fill"
                             else s.orientation),
+            **({"crop": list(s.subject_crop)} if s.subject_crop else {}),
+            # a looked-at window must render as looked at: no time-lapse
+            # stretching it into footage nobody checked
+            **({"checked": True} if s.beat_index is not None else {}),
             "slowmo": False,
             "mean_ydif": 0.0,
             "reason": s.reason or "from the typed EditPlan",
@@ -366,7 +377,7 @@ def _cut_frames(spec: RenderSpec, most: int = 3) -> list[bytes]:
 
 
 def run_music(job_id: str, spec: RenderSpec, on_line=None,
-              music: "Music | None" = None) -> dict:
+              music: "Music | None" = None, composition=None) -> dict:
     """Stage 7, via the EXISTING extras.music_stage. No second audio engine.
 
     Must run after `join` and before `master`: `music_stage` measures
@@ -390,7 +401,7 @@ def run_music(job_id: str, spec: RenderSpec, on_line=None,
     first, from all of it, and handed to `music_stage` down the path it
     already has for an operator's own track. `prepare_track` still does
     the fitting, `master_stage` still does the mix, and no protected file
-    changes. If the render fails for any reason the settings are left
+    changes. Claude MIDI requires its own score. For other providers the settings are left
     exactly as they were and the mood-only engine runs, so this can make
     the music better and cannot make the build silent.
     """
@@ -406,13 +417,31 @@ def run_music(job_id: str, spec: RenderSpec, on_line=None,
         from . import score_tools as _score
         duration, marks = _cut_shape(spec)
         track = None
-        # A licensed track from the music library first, in the mood the
-        # Music agent chose (music_library.py). Then an AI-composed track
-        # when one is configured (Lyria 3, ai_music.py); the code-composed
-        # score is the last fallback, so the cut is always scored.
         import os as _os
         from . import music_library as _lib
-        if (_os.environ.get("AT_MUSIC_LIBRARY") or "on").lower() != "off":
+        provider = _os.getenv("AT_MUSIC_PROVIDER", "").strip().lower()
+        claude_mode = provider == "claude-midi" or composition is not None
+        if composition is not None:
+            from . import composer
+            try:
+                track, plan = composer.render(composition, spec.build_dir,
+                                              duration, marks, emit)
+            except Exception as exc:                        # noqa: BLE001
+                track, plan = None, {"provider": "claude-midi",
+                                     "error": f"render failed ({type(exc).__name__})"}
+            if not track or not Path(track).is_file():
+                track = None
+        if claude_mode and track is None:
+            # Claude could not score this cut (outage, credit, unusable
+            # reply). A whole day's video must not fail for it, and a
+            # licensed track is never the stand-in: the built-in score
+            # below is used, and the miss is reported, not hidden.
+            emit("no Claude score for this cut; the built-in score is used")
+            plan = {"provider": "claude-midi", "error": plan.get("error")
+                    if plan else "no Claude score"}
+        # Other providers keep their original fallback chain.
+        if (track is None and not claude_mode
+                and (_os.environ.get("AT_MUSIC_LIBRARY") or "on").lower() != "off"):
             try:
                 track, lib_plan = _lib.build(
                     getattr(music, "mood", None) or "lofi", duration,
@@ -424,7 +453,7 @@ def run_music(job_id: str, spec: RenderSpec, on_line=None,
             if track is not None:
                 plan = lib_plan
         from . import ai_music as _ai
-        if track is None and _ai.enabled():
+        if track is None and not claude_mode and _ai.enabled():
             track, ai_plan = _ai.compose(music, job_id, spec.build_dir,
                                          duration, marks, on_line=emit,
                                          images=_cut_frames(spec))

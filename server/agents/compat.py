@@ -415,6 +415,19 @@ def _project_output(build: Path, render: RenderResult | None,
     if meta and not Path(meta.get("path", "")).exists():
         meta = None                       # canonical file has gone
 
+    # The canonical file is always the LAST render. When an escalation ships
+    # an earlier, better attempt, that attempt's archive is the delivered
+    # video - otherwise the package pairs one attempt's score with another
+    # attempt's file (13 Dec: score of attempt 1, video of attempt 2).
+    earlier = (render is not None and render.attempt < attempts
+               and Path(render.video_path).exists())
+    if meta and earlier:
+        keep = {k: meta[k] for k in ("music", "keep_audio", "has_source_audio",
+                                     "sample_rate") if k in meta}
+        meta = None
+    else:
+        keep = {}
+
     if meta is None and render is not None:
         archived = Path(render.video_path)
         if not archived.exists():
@@ -435,6 +448,7 @@ def _project_output(build: Path, render: RenderResult | None,
             "orientation": ("vertical" if (t.height or 0) > (t.width or 0)
                             else "horizontal"),
             "resolution": f"{t.width}x{t.height}",
+            **keep,
         }
 
     if meta is None:

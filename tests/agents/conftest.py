@@ -58,7 +58,10 @@ _LLM_ENV = ("AT_LLM_API_KEY", "AT_VISION_API_KEY", "AT_LLM_PROVIDER",
             "AT_VISION_MODEL", "AT_VISION_BASE_URL",
             # the Claude fallback is a model too
             "AT_FALLBACK_API_KEY", "ANTHROPIC_API_KEY", "AT_FALLBACK_MODEL",
-            "AT_FALLBACK_BASE_URL")
+            "AT_FALLBACK_BASE_URL",
+            # a local .env choosing the Claude composer must not change what
+            # the tests render; a test that wants it sets it itself
+            "AT_MUSIC_PROVIDER")
 
 
 @pytest.fixture(autouse=True)
@@ -136,7 +139,10 @@ def calm_clip(media_root) -> Path:
         return path
     subprocess.run(
         [FFMPEG, "-nostdin", "-v", "error", "-y",
-         "-f", "lavfi", "-i", "gradients=s=320x240:r=30:d=6:speed=0.02",
+         # FFmpeg randomises both colours and gradient direction by default.
+         # Pin the source so the same slow opening is evaluated on every run.
+         "-f", "lavfi", "-i",
+         "gradients=s=320x240:r=30:d=6:speed=0.02:seed=42:c0=0x304050:c1=0xb4c4d4",
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
          "-pix_fmt", "yuv420p", str(path)],
         check=True, capture_output=True)

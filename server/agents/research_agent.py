@@ -137,7 +137,8 @@ class ResearchAgent(Agent):
                 revision: int = 0) -> Artifact[ResearchReport]:
         started = time.time()
         domain = (ctx.job.settings.domain or "").strip()
-        search = SearchClient()
+        from .tools.search_tools import for_subject
+        search = for_subject(SearchClient(), domain)
         sdesc = search.describe()
         ldesc = ctx.llm.describe()
 
@@ -154,7 +155,8 @@ class ResearchAgent(Agent):
 
         # ---- freshness-aware cache -------------------------------------
         inputs_hash = self.hash_inputs(
-            domain, queries, sdesc.get("provider"), ldesc.get("model"),
+            domain, queries, sdesc.get("provider"), sdesc.get("snapshot"),
+            ldesc.get("model"),
             PROMPT_VERSION,
             # a time bucket, so identical research is reused within the TTL
             # and genuinely re-read after it
@@ -218,7 +220,7 @@ class ResearchAgent(Agent):
                                        "the model reply was unusable",
                                        cost=cost)
 
-        decisions = self._decisions(payload, live=True)
+        decisions = self._decisions(payload, live=payload.live)
         ctx.emit("research: %d evidence, %d trend(s), %d opportunity(ies), "
                  "confidence %.2f"
                  % (len(payload.evidence), len(payload.trends),
@@ -272,6 +274,9 @@ class ResearchAgent(Agent):
             today=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
             subject=domain, evidence=listing)
 
+        if sdesc.get("provider") == "youtube_archive":
+            prompt += ("\nThese references are historical titles only. Do not infer "
+                       "current trends, view counts or popularity. Return trends: [].")
         span.tool("llm.complete_json", purpose="research-synthesis",
                   evidence=len(evidence), prompt_chars=len(prompt))
         raw, reply = ctx.llm.complete_json(prompt, max_tokens=1600)
@@ -300,6 +305,10 @@ class ResearchAgent(Agent):
                            ContentOpportunity, ("idea", "rationale"))
 
         confidence = _num(raw.get("confidence"), 0.0, 1.0)
+        if sdesc.get("provider") == "youtube_archive":
+            trends = []
+            confidence = min(confidence, 0.55)
+            limitations.append("Archived YouTube titles, not live web trends")
         # thin or undated evidence caps how confident the report may claim to
         # be, whatever the model said about itself
         if undated == len(evidence):
