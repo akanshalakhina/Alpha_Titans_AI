@@ -51,7 +51,7 @@ def _payload(store, job_id: str, kind: str, cls):
 
 
 def gather(job_id: str, build_dir) -> dict:
-    from .artifacts import Animation, ContentStrategy, EditPlan, Story
+    from .artifacts import Animation, ContentStrategy, EditPlan, Story, RenderResult
     from .store import shared_store
     build = Path(build_dir)
     store = shared_store(outputs=build.parent)
@@ -59,6 +59,20 @@ def gather(job_id: str, build_dir) -> dict:
     story = _payload(store, job_id, "Story", Story) or {}
     anim = _payload(store, job_id, "Animation", Animation) or {}
     plan = _payload(store, job_id, "EditPlan", EditPlan) or {}
+    render = _payload(store, job_id, "RenderResult", RenderResult) or {}
+    # When an earlier attempt wins, document the selected plan, not the last.
+    if (build / "checkpoints.db").is_file():
+        from .compat import _graph_status
+        state = _graph_status(job_id, build)
+        for kind, cls, key in (("EditPlan", EditPlan, "edit_plan_id"),
+                               ("RenderResult", RenderResult, "render_id")):
+            if state.get(key):
+                selected = next((a for a in store.all_revisions(job_id, kind, cls)
+                                 if a.artifact_id == state[key]), None)
+                if selected and kind == "EditPlan":
+                    plan = selected.payload.model_dump(mode="json")
+                elif selected:
+                    render = selected.payload.model_dump(mode="json")
     finish = {}
     try:
         finish = json.loads((build / "manifest.json").read_text(
@@ -67,6 +81,12 @@ def gather(job_id: str, build_dir) -> dict:
         pass
 
     beats = story.get("beats") or []
+    segs = plan.get("segments") or []
+    mapped = any(s.get("beat_index") is not None for s in segs)
+    if mapped:
+        lookup = {(b.get("clip_id"), b.get("index")): b for b in beats}
+        beats = [lookup[k] for k in ((s.get("clip_id"), s.get("beat_index"))
+                                    for s in segs) if k in lookup]
     by_role: dict[str, list[dict]] = {}
     for b in beats:
         by_role.setdefault(str(b.get("role") or "develop"), []).append(b)
@@ -84,7 +104,7 @@ def gather(job_id: str, build_dir) -> dict:
     # no beats for a sequence: use Story's written outline, marked as such
     for s in sequence:
         text = (story.get(OUTLINE_FIELD.get(s["sequence"], "")) or "").strip()
-        if not s["ours"] and text:
+        if not mapped and not s["ours"] and text:
             s["ours"] = f"{text} (story outline, not tied to a shot)"
             s["from_outline"] = True
     # the ending is always ours: the end card asks to subscribe
@@ -93,7 +113,12 @@ def gather(job_id: str, build_dir) -> dict:
             s["ours"] = f"{s['ours']}; {END_CARD}" if s["ours"] else END_CARD
 
     hook = strat.get("hook") or {}
-    segs = plan.get("segments") or []
+    opening = plan.get("hook_text") or story.get("hook") or hook.get("description")
+    pair = plan.get("visual_hook")
+    if render.get("visual_hook_applied") and pair:
+        opening = " → ".join(f"{pair[k]['upper']} {pair[k]['lower']}"
+                             for k in ("setup", "reveal"))
+        sequence[0]["ours"] = opening
     return {
         "job_id": job_id,
         "what_is_built": strat.get("central_topic") or story.get("logline"),
@@ -105,8 +130,9 @@ def gather(job_id: str, build_dir) -> dict:
                    if beats else
                    "build story, outline only (no shot-by-shot beats)"
                    if any(s.get("from_outline") for s in sequence) else None),
-        "start": story.get("hook") or hook.get("description"),
-        "finish": story.get("payoff") or story.get("ending"),
+        "start": opening,
+        "finish": ((beats[-1].get("narrative") if beats else None) if mapped
+                   else story.get("payoff") or story.get("ending")),
         "curiosity": strat.get("engagement_strategy")
         or story.get("progression"),
         "pacing": strat.get("pacing"),

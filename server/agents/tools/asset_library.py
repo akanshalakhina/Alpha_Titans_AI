@@ -21,9 +21,8 @@ THE DEFAULTS
 ------------
 Four plain shapes are generated on demand so a fresh install can use
 overlays without the operator going to find artwork. They are drawn here
-in pure standard library - zlib and struct write the PNG - because
-Pillow is not in `requirements.txt`, and something that ships as a
-default must not depend on a package that happens to be installed.
+in pure standard library - zlib and struct write the PNG - so the
+defaults never depend on an imaging package being importable.
 
 They are deliberately plain: white, soft-edged, no colour and no
 branding, so they read on any footage and look like punctuation rather

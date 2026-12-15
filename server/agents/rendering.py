@@ -52,6 +52,58 @@ def _outputs_root(build_dir: str):
         adapter_mod.OUTPUTS = previous
 
 
+
+
+def _title_card(spec, target):
+    """Burn the short opening question into the already framed shot, once."""
+    import subprocess
+    import tempfile
+    from PIL import Image, ImageDraw, ImageFont
+    from .branding import font
+
+    width, height = spec.canvas
+    size = round(min(width, height) * 0.075)
+    face = font()
+    if not face:
+        raise RuntimeError("No title font available")
+    text = spec.hook_text
+    while size >= 12:
+        style = ImageFont.truetype(face, size)
+        x0, y0, x1, y1 = style.getbbox(text)
+        if x1 - x0 < width * 0.84:
+            break
+        size -= 2
+    else:
+        raise ValueError("Opening title exceeds safe width")
+    inset = round(size * 0.36)
+    w = x1 - x0 + inset * 2
+    h = y1 - y0 + inset * 2
+    left = (width - w) // 2
+    top = round(height * (0.82 if width >= height else 0.14)) - h // 2
+    title = Image.new("RGBA", (width, height))
+    pen = ImageDraw.Draw(title)
+    pen.rounded_rectangle((left, top, left+w, top+h), radius=round(size*0.18),
+                          fill=(12, 20, 34, 237))
+    pen.rounded_rectangle((left, top, left+max(4, size//7), top+h),
+                          radius=3, fill="#FFCF22")
+    pen.text((left+inset-x0, top+inset-y0), text, font=style, fill="#FFDC54")
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        layer = Path(tmp) / "question.png"
+        output = Path(tmp) / "intro.mp4"
+        title.save(layer)
+        subprocess.run([
+            os.environ.get("AT_FFMPEG", "ffmpeg"), "-nostdin", "-v", "error",
+            "-i", str(target), "-i", str(layer), "-filter_complex_threads", "2",
+            "-filter_complex", "[0:v][1:v]overlay=repeatlast=1:format=auto,format=yuv420p[v]",
+            "-map", "[v]", "-map", "0:a?", "-c:a", "copy", "-c:v", "libx264",
+            "-preset", "veryfast", "-crf", str(spec.crf), str(output)
+        ], timeout=90, capture_output=True, check=True)
+        frames = VT.frame_count(str(output))
+        if not frames or frames != VT.frame_count(str(target)):
+            raise RuntimeError("Opening title changed frame count")
+        os.replace(output, target)
+
+
 class RenderingAgent(Agent):
     id = "rendering"
     produces = "RenderResult"
@@ -111,7 +163,30 @@ class RenderingAgent(Agent):
                                pool=ctx.pool, timeout_s=stage_timeout_s)
         if rc != 0:
             raise RuntimeError(f"cut failed (exit {rc}): {out[-500:]}")
+        hook_applied = False
+        if spec.visual_hook:
+            from . import creative_hook
+            import subprocess
+            try:
+                if 1 not in reused:
+                    target = Path(spec.build_dir) / "parts" / "p01.mp4"
+                    ctx.pool.run(creative_hook.render, spec, target)
+                hook_applied = True
+                span.tool("render.visual_hook", text=spec.visual_hook.text,
+                          reused=1 in reused)
+            except (OSError, ValueError, KeyError, ImportError, RuntimeError,
+                    subprocess.SubprocessError) as exc:
+                # Do not silently deliver a different opening than the one reviewed.
+                RT._key_path(Path(spec.build_dir), 1).unlink(missing_ok=True)
+                raise RuntimeError("Could not render the verified opening") from exc
+        if RT.question_card(spec) and 1 not in reused:
+            target = Path(spec.build_dir) / "parts" / "p01.mp4"
+            ctx.pool.run(_title_card, spec, target)
+            span.tool("render.question_card", shot=1)
         RT.write_cache_keys(spec)
+        if spec.visual_hook and not hook_applied:
+            # A fallback is not a successful hook cache entry.
+            RT._key_path(Path(spec.build_dir), 1).unlink(missing_ok=True)
         seg_wall = round(time.time() - seg_started, 2)
 
         span.tool("pipeline.join", stage="join", cuts=len(spec.segments) - 1)
@@ -255,7 +330,7 @@ class RenderingAgent(Agent):
         ]
 
         result = RenderResult(
-            attempt=attempt, video_path=video_path,
+            attempt=attempt, video_path=video_path, visual_hook_applied=hook_applied,
             canonical_path=canonical,
             thumbnail_path=(str(Path(job.build_dir) / meta["thumbnail"])
                             if meta.get("thumbnail") else None),

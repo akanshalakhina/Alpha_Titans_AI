@@ -445,6 +445,61 @@ def get_published_video(job_id: str):
     return out
 
 
+_FEEDBACK_LOCK = threading.Lock()
+
+
+def _refresh_feedback(job_id):
+    """Re-read local analytics and recompute Learning, without a new render."""
+    from types import SimpleNamespace
+    from . import runner
+    from .artifacts import (ContentStrategy, CriticResult, EditPlan, Publishing,
+                            ResearchReport, Title)
+    from .learning import LearningAgent
+    from .performance import PerformanceAnalysisAgent
+    from .trace import shared_tracer
+    _, build = runner.job_paths(job_id)
+    store = shared_store(outputs=build.parent)
+    if not store.has_job(job_id):
+        return {"status": "no_job_history"}
+    with _FEEDBACK_LOCK:
+        trace = shared_tracer(outputs=build.parent)
+        state = compat._graph_status(job_id, build)
+        ctx = SimpleNamespace(store=store, tracer=trace, emit=lambda _: None,
+                              job=SimpleNamespace(job_id=job_id, build_dir=str(build)))
+
+        def chosen(model, key):
+            versions = store.all_revisions(job_id, model.__name__, model)
+            return next((art for art in versions if art.artifact_id == state.get(key)),
+                        versions[-1] if versions else None)
+
+        def update(agent, inputs):
+            args = {name: art.payload if art else None for name, art in inputs.items()}
+            with trace.node(job_id, agent.id, agent.id,
+                            input_artifacts=[a.artifact_id for a in inputs.values() if a]) as span:
+                span.note("analytics refresh; no model call, rendering or publication")
+                return agent.execute(ctx, span, **args,
+                                     revision=store.next_revision(job_id, agent.produces))
+
+        shared = {"publishing": chosen(Publishing, "publishing_id"),
+                  "critic": chosen(CriticResult, "critic_id")}
+        perf = update(PerformanceAnalysisAgent(), {
+            **shared, "research": chosen(ResearchReport, "research_id"),
+            "title": chosen(Title, "title_id")})
+        learned = update(LearningAgent(), {
+            **shared, "performance": perf,
+            "strategy": chosen(ContentStrategy, "content_strategy_id"),
+            "plan": chosen(EditPlan, "edit_plan_id")})
+        return {"status": perf.payload.status, "learning": learned.payload.status,
+                "samples_needed": learned.payload.history.samples_needed,
+                "evidence_key": learned.payload.evidence_key}
+
+
+@router.post("/jobs/{job_id}/learning/refresh")
+def refresh_feedback(job_id: str):
+    _require_agent_job(job_id)
+    return _refresh_feedback(job_id)
+
+
 @router.post("/jobs/{job_id}/published")
 def set_published_video(job_id: str, body: dict | None = None):
     """Record the YouTube video this build became.
@@ -474,7 +529,7 @@ def set_published_video(job_id: str, body: dict | None = None):
     if not build.exists():
         raise HTTPException(404, f"{job_id} has no build folder")
     rec = AS.save_reference(build, video_id, raw.strip())
-    return {"job_id": job_id, **rec}
+    return {"job_id": job_id, **rec, "feedback": _refresh_feedback(job_id)}
 
 
 @router.delete("/jobs/{job_id}/published")
@@ -485,7 +540,8 @@ def clear_published_video(job_id: str):
     from . import runner
     from .tools import analytics_store as AS
     _src, build = runner.job_paths(job_id)
-    return {"job_id": job_id, "cleared": AS.clear_reference(build)}
+    cleared = AS.clear_reference(build)
+    return {"job_id": job_id, "cleared": cleared, "feedback": _refresh_feedback(job_id)}
 
 
 @router.post("/jobs/{job_id}/learning/approve")
@@ -504,10 +560,20 @@ def approve_learning(job_id: str):
     """
     _require_agent_job(job_id)
     from .learning import approve as _approve
-    fresh = _approve(job_id)
+    from .artifacts import Learning
+    from . import runner
+    _, build = runner.job_paths(job_id)
+    last = shared_store(outputs=build.parent).get(job_id, "Learning", Learning)
+    if (not last or not last.payload.evidence_key or not last.payload.finding or
+            any(g.state != "passed" for g in last.payload.gates if g.gate != "human_approval")):
+        raise HTTPException(409, "No statistically validated pacing proposal to approve")
+    fresh = _approve(job_id, last.payload.evidence_key)
+    feedback = _refresh_feedback(job_id)
+    if (feedback.get("evidence_key") != last.payload.evidence_key
+            or feedback.get("learning") != "learned"):
+        raise HTTPException(409, "Evidence changed; review the refreshed report first")
     return {"job_id": job_id, "approved": True, "already": not fresh,
-            "note": ("the Learning report is rebuilt on the next run of "
-                     "that node; approval alone changes nothing on disk")}
+            "feedback": feedback, "note": "Guidance ready; production settings unchanged"}
 
 
 def _interrupted(job_id: str) -> dict | None:

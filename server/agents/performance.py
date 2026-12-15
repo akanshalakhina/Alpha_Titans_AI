@@ -258,10 +258,13 @@ class PerformanceAnalysisAgent(Agent):
             sorted(NEEDS),
             reference["video_id"] if reference else None,
             (row.views, row.watch_minutes, row.likes, row.subs_gained,
-             row.first_day, row.last_day) if row else None)
+             row.first_day, row.last_day, row.days_tracked,
+             row.source_file) if row else None, "analytics-v2")
         cached = ctx.store.get_by_inputs(ctx.job.job_id, "PerformanceAnalysis",
                                          inputs_hash, PerformanceAnalysis)
-        if cached is not None:
+        # Never silently return a superseded report after a link is changed or removed.
+        if cached is not None and cached.revision == ctx.store.next_revision(
+                ctx.job.job_id, "PerformanceAnalysis") - 1:
             span.cache(1)
             span.note("reusing the performance report: the publication, the "
                       "project's analytics access and the signals set aside "
@@ -276,7 +279,9 @@ class PerformanceAnalysisAgent(Agent):
                         for m, col in FROM_EXPORT.items()]
             payload = PerformanceAnalysis(
                 status="measured", provider="youtube_export", published=True,
-                video_id=row.video_id, window_days=row.window_days,
+                video_id=row.video_id, first_day=row.first_day, last_day=row.last_day,
+                window_days=(min(row.window_days, int(row.days_tracked))
+                             if row.days_tracked > 0 else row.window_days),
                 measured=measured,
                 publishing_status=publishing.status if publishing else None,
                 # everything the daily table does not carry stays named as
@@ -315,6 +320,13 @@ class PerformanceAnalysisAgent(Agent):
             limitations=self._limitations(scan, excluded))
 
         why = self._why(payload)
+        if reference:
+            why = ("recorded video has no matching analytics export row" if export.files
+                   else "recorded video needs a readable analytics CSV")
+            payload = payload.model_copy(update={
+                "video_id": reference["video_id"], "published": True,
+                "limitations": [why],
+                "next_steps": ["Import an export containing the linked video ID and refresh analytics."]})
         span.fallback(f"no performance data ({why})")
         ctx.emit(f"performance: unavailable - {why}; nothing was estimated")
         return self.wrap(
@@ -365,8 +377,7 @@ class PerformanceAnalysisAgent(Agent):
                  "no_publishing_plan": "no publishing plan exists",
                  "no_video_reference": "nothing records which video it would "
                                        "be",
-                 "no_analytics_provider": "nothing in this project can read "
-                                          "analytics"}
+                 "no_analytics_provider": "no matching YouTube analytics export"}
         return "; ".join(parts[r] for r in p.reasons)
 
     # ------------------------------------------------------- next steps
@@ -415,6 +426,21 @@ class PerformanceAnalysisAgent(Agent):
 
     def _decisions(self, p: PerformanceAnalysis,
                    publishing: Publishing | None, why: str) -> list[Decision]:
+        if p.status == "measured":
+            return [
+                Decision(what="Publication", chose="Linked YouTube upload",
+                         why="A recorded video ID matches the analytics export",
+                         decided_by="measurement", confidence=1.0),
+                Decision(what="Analytics provider", chose=p.provider,
+                         why="Matched by video ID, not by title or filename",
+                         decided_by="measurement", confidence=1.0),
+                Decision(what="Performance data",
+                         chose=f"{len(p.measured)} metrics across {p.window_days} day(s)",
+                         why="Only metrics present in the linked export are outcomes",
+                         decided_by="measurement", confidence=1.0)]
+        if p.video_id:
+            return [Decision(what="Performance data", chose="Waiting for analytics",
+                             why=why, decided_by="fallback", confidence=1.0)]
         gap = {g.reason: g for g in p.gaps}
         out = [Decision(
             what="Analytics provider",

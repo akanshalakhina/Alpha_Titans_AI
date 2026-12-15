@@ -199,14 +199,18 @@ class VisionAgent(Agent):
                 clip_set: ClipAnalysisSet,
                 revision: int = 0) -> Artifact[VisionAnalysis]:
         started = time.time()
+        from .tools import temporal
         domain = ctx.job.settings.domain
         describe = ctx.llm.describe()
+        follow = temporal.enabled() and any(k in (domain or "").lower()
+                                            for k in ("lego", "robot", "build", "technic"))
 
         inputs_hash = self.hash_inputs(
             [(c.clip_id, c.technical.duration, c.motion.mean_ydif)
              for c in clip_set.clips],
             domain, describe.get("provider"), describe.get("model"),
-            _frames_per_clip(), "vision-prompt-v1",
+            _frames_per_clip(), "vision-prompt-v1", temporal.VERSION, follow,
+            [(c.clip_id, c.technical.display, c.technical.fps) for c in clip_set.clips],
         )
 
         # Existing cache convention: same footage, same domain, same model and
@@ -286,6 +290,24 @@ class VisionAgent(Agent):
                                   _why_nothing(failures),
                                   partial=clips, failures=failures,
                                   cost=(tok_in, tok_out, usd))
+
+        if follow:
+            # Bound requests for an entire production, not just individual clips.
+            budget = max(1, min(temporal.MAX_STRIPS, 24 // len(analysed)))
+            deadline = started + 740
+            for previous in analysed:
+                clip = clip_set.by_id(previous.clip_id)
+                if time.time() >= deadline:
+                    span.note("Temporal analysis budget exhausted; remaining clips use overview")
+                    break
+                if not clip or clip.technical.duration < 2.5:
+                    continue
+                updated, spent = temporal.analyse(ctx, span, clip, previous, budget)
+                tok_in += spent[0]
+                tok_out += spent[1]
+                usd += spent[2]
+                clips[clip.clip_id] = updated
+            analysed = [c for c in clips.values() if c.analysed]
 
         # ---- cross-clip pass: summaries only, no images --------------------
         cross, cross_cost = self._analyse_across(ctx, span, analysed, domain)

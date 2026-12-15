@@ -1017,3 +1017,58 @@ def test_nothing_in_the_server_asks_to_see_seeded_rows():
     src = (root / "agents" / "learning.py").read_text(encoding="utf-8")
     assert "include_seeded=True" not in src, (
         "learning.py may DEFINE the flag; it must never pass it")
+
+
+def test_approval_and_changed_metrics_refresh_with_same_report_count(learn_ctx, tracer_span, monkeypatch):
+    from datetime import date, timedelta
+    from agents import learning as team
+    monkeypatch.delenv("AT_LEARNING_AUTO_APPROVE", raising=False)
+    start = date(2025, 1, 1)
+
+    def outcome(i, views, rev):
+        job = f"cohort-{i:02d}"
+        day = start + timedelta(days=2*i)
+        metric = _measured(views, 7, f"test{i:07d}").model_copy(update={
+            "first_day": str(day), "last_day": str(day + timedelta(days=6))})
+        learn_ctx.store.put(Artifact[PerformanceAnalysis](
+            job_id=job, kind="PerformanceAnalysis", revision=rev,
+            produced_by="performance_analysis", inputs_hash=f"metric-{i}-{rev}",
+            payload=metric))
+
+    for i in range(30):
+        _strategy(learn_ctx, f"cohort-{i:02d}", "fast" if i % 2 else "slow")
+        outcome(i, 2000 if i % 2 else 1000, 0)
+    first = run(learn_ctx, tracer_span).payload
+    assert first.finding and not first.learned
+    assert first.finding.view_difference_ci95[0] > 0
+    assert all(g.state == "passed" for g in first.gates[:-1])
+    assert team.approve(learn_ctx.job.job_id, first.evidence_key)
+    approved = run(learn_ctx, tracer_span, revision=1).payload
+    assert approved.learned and not approved.configuration_changed
+    assert "fast" in team.guidance(learn_ctx.store)
+    outcome(1, 2100, 1)
+    changed = run(learn_ctx, tracer_span, revision=2).payload
+    assert first.evidence_key != changed.evidence_key
+    assert not changed.learned and not team.guidance(learn_ctx.store)
+
+
+def test_matching_one_video_twice_never_counts_twice(learn_ctx):
+    from agents.learning import _samples
+    for job in ("first-job", "second-job"):
+        _strategy(learn_ctx, job, "fast")
+        other_job(learn_ctx, job, _measured())
+    assert len(_samples(learn_ctx.store, learn_ctx.job.job_id)) == 1
+    _strategy(learn_ctx, "immature-job", "fast")
+    other_job(learn_ctx, "immature-job", _measured(vid="other-vid01", window=3))
+    assert len(_samples(learn_ctx.store, learn_ctx.job.job_id)) == 1
+
+
+def test_one_outlier_cannot_win_the_bootstrap():
+    from agents.learning import _Sample, compare, _gates
+    samples = [_Sample(str(i), "fast" if i%2 else "slow",
+                       5000 if i == 1 else (150 if i >= 24 and i%2 else 100),
+                       100, 7, i) for i in range(30)]
+    finding = compare(samples)
+    assert finding.effect > 0.1 and finding.view_difference_ci95[0] <= 0
+    h = history(performance_reports=30, usable_samples=30, window_days=45)
+    assert next(g for g in _gates(h, finding) if g.gate == "practical_effect").state == "failed"

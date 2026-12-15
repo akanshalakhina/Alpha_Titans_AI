@@ -403,6 +403,11 @@ TOP_UP_MIN = 2.0
 # A looked-at window scoring below this (0-10, shot_check) is not used: an
 # empty table or a hand over the lens is worse than a shorter video.
 TOP_UP_MIN_LOOK = 5.0
+# A story-first cut (a numbered story, or a long video) may grow to this
+# multiple of its story shots, with looked-at moments scoring at least
+# STORY_MIN_LOOK - build steps a viewer can see, not filler.
+STORY_TOP_UP_FACTOR = 2.0
+STORY_MIN_LOOK = 6.0
 
 
 def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
@@ -453,9 +458,11 @@ def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
         # Intentional edits keep their narrative order on Shorts as well.
         story_first = True
     if story_first:
-        # Added screen time may be at most one fifth of the resulting raw cut.
+        # Added screen time may be at most half of the resulting raw cut.
         # Keep the bookends and never pad a long story with unseen windows.
-        cap = round(have * 1.25, 2)
+        # (It was a fifth; 13 Dec: the long cuts came out short and repeated
+        # the few story shots instead of showing more of the build.)
+        cap = round(have * STORY_TOP_UP_FACTOR, 2)
         # A Short's target is a length for its format, not padding: it may
         # be filled up to it, still only with looked-at, clean moments.
         if target_seconds >= 60 and target_seconds > cap:
@@ -504,7 +511,7 @@ def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
             if pool is not None:
                 turned_down += sum(1 for w in pool
                                    if w[3] < TOP_UP_MIN_LOOK)
-                minimum = 7 if story_first else TOP_UP_MIN_LOOK
+                minimum = STORY_MIN_LOOK if story_first else TOP_UP_MIN_LOOK
                 pool = [w for w in pool if w[3] >= minimum]
             pools[clip.clip_id] = pool
         pool = pools[clip.clip_id]

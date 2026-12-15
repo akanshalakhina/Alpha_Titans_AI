@@ -111,6 +111,8 @@ def runs(tmp_path_factory, lively_clip, calm_clip):
     out = {}
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("AT_SHOT_CHECK", "1")
+        mp.setenv("AT_CREATIVE_REVIEW", "off")  # pre-gate recording and routing mocks
+        mp.setenv("AT_TEMPORAL_ANALYSIS", "off")  # historical recordings
         mp.setenv("AT_VISUAL_REVIEW", "1")
         mp.delenv("AT_MUSIC_PROVIDER", raising=False)
         mp.delenv("AT_SEARCH_API_KEY", raising=False)
@@ -123,6 +125,7 @@ def runs(tmp_path_factory, lively_clip, calm_clip):
             # the switches the tape was recorded under (see production_env)
             with pytest.MonkeyPatch.context() as tape:
                 tape.setenv("AT_MAX_CUT", "0")
+                tape.setenv("AT_VISUAL_HOOK", "off")  # tape predates the image pair
                 tape.setenv("AT_MUSIC_LIBRARY", "off")
                 try:
                     final = run_job(job, llm=replay.client(), pool=pool,

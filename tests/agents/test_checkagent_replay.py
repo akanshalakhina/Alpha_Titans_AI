@@ -64,6 +64,8 @@ def production_env(monkeypatch):
     search are OFF: they call out without going through LLMClient, so a
     replay could not serve them."""
     monkeypatch.setenv("AT_SHOT_CHECK", "1")
+    monkeypatch.setenv("AT_CREATIVE_REVIEW", "off")  # pre-gate recording and routing mocks
+    monkeypatch.setenv("AT_TEMPORAL_ANALYSIS", "off")  # historical recordings
     monkeypatch.setenv("AT_VISUAL_REVIEW", "1")
     monkeypatch.delenv("AT_MUSIC_PROVIDER", raising=False)
     monkeypatch.delenv("AT_SEARCH_API_KEY", raising=False)
@@ -72,6 +74,7 @@ def production_env(monkeypatch):
     # cut, so the replay would no longer check the run that was recorded.
     # Re-recording (AT_RECORD_CASSETTE=1) lets these go back to defaults.
     monkeypatch.setenv("AT_MAX_CUT", "0")
+    monkeypatch.setenv("AT_VISUAL_HOOK", "off")  # tape predates the image pair
     monkeypatch.setenv("AT_MUSIC_LIBRARY", "off")
 
 
@@ -154,8 +157,12 @@ def test_a_recorded_run_replays_the_same_way(production_env, agent_root,
     assert not replay.mismatches, (
         f"calls the recording never made: {replay.mismatches} - an agent "
         f"now asks the model more often; re-record if that is intended")
-    assert not replay.unused(), (
-        f"recorded calls never asked for: {replay.unused()} - an agent now "
+    # The tape predates "no narration means no voiceover call": with the
+    # setting at "none" that recorded call is expected to go unused.
+    unused = [u for u in replay.unused()
+              if not (u[0] == "voiceover" and job.settings.voiceover == "none")]
+    assert not unused, (
+        f"recorded calls never asked for: {unused} - an agent now "
         f"asks less often; re-record if that is intended")
     assert got["status"] == expect["status"]
     assert got["agents"] == expect["agents"], (

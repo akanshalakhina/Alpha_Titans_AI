@@ -184,7 +184,9 @@ def test_why_master_stages_own_frame_never_varies_on_the_agent_path():
 def test_nothing_in_the_project_generates_an_image():
     root = Path(__file__).resolve().parents[2]
     reqs = (root / "requirements.txt").read_text().lower()
-    for lib in ("pillow", "diffusers", "opencv", "imageio", "replicate"):
+    # Pillow is allowed: it only lays real video frames and text side by
+    # side (visual hook, branding cards). It cannot invent a picture.
+    for lib in ("diffusers", "opencv", "imageio", "replicate"):
         assert lib not in reqs, f"{lib} would be an image capability"
     for py in list((root / "server").rglob("*.py")) + \
             list((root / "pipeline").rglob("*.py")):

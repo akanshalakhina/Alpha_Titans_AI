@@ -213,14 +213,18 @@ def test_the_director_uses_the_checked_shot_and_keeps_the_fallback():
                              {"clip_id": "a.mp4", "target_seconds": 6.0,
                               "reason": "then again"}]}
     asked = []
+    steady = []
 
-    def screen(c, want, taken, purpose):
+    def screen(c, want, taken, purpose, include=None, **kw):
         asked.append(purpose)
+        steady.append(kw.get("steady"))
         return (40.0, 46.0, 1.0, ["checked"]) if purpose == "then again" else None
 
     segs, notes = EditingDirectorAgent()._segments_from_proposal(
         Span(), cs, proposal, {}, screen=screen)
     assert asked == ["open on it", "then again"]
+    # with no story, only the opening may be a still view
+    assert steady == [True, False]
     assert (segs[1].start, segs[1].end) == (40.0, 46.0)
     assert segs[0].end > segs[0].start, "the first fell back to the search"
 

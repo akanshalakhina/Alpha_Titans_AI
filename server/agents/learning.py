@@ -49,6 +49,7 @@ there is nothing to phrase, so no model is called: this is deterministic.
 from __future__ import annotations
 
 import inspect
+import random
 import time
 
 from .artifacts import (CohortArm, CohortFinding, ContentStrategy,
@@ -141,12 +142,13 @@ class _Sample:
     where both are present for one `job_id`.
     """
 
-    __slots__ = ("job_id", "pacing", "views", "watch", "window", "at")
+    __slots__ = ("job_id", "pacing", "views", "watch", "window", "at", "video_id", "dated")
 
     def __init__(self, job_id, pacing, views, watch, window, at):
         self.job_id, self.pacing = job_id, pacing
         self.views, self.watch = views, watch
         self.window, self.at = window, at
+        self.video_id, self.dated = "", False
 
 
 def _metric(payload, name: str) -> float:
@@ -189,7 +191,9 @@ def _samples(store, job_id: str,
     having to remember to. Nothing in `server/` passes it, and a test
     holds that.
     """
-    out = []
+    from .tools.analytics_store import _date
+    seen = {}
+    ambiguous = set()
     for jid in sorted(set(store.jobs()) | {job_id}):
         try:
             perf = store.get(jid, "PerformanceAnalysis", PerformanceAnalysis)
@@ -222,10 +226,26 @@ def _samples(store, job_id: str,
         pacing = (strat.payload.pacing or "").strip()
         if not pacing:
             continue
-        out.append(_Sample(jid, pacing, _metric(p, "views"),
-                           _metric(p, "watch_time"), p.window_days,
-                           perf.produced_at))
-    out.sort(key=lambda s: s.at)
+        if p.window_days < MIN_METRIC_AGE_DAYS or _metric(p, "views") <= 0:
+            continue
+        # One upload can only contribute once. If two job mappings disagree
+        # about pacing, neither is evidence until the mapping is corrected.
+        prior = seen.get(p.video_id)
+        if prior and prior[1].pacing != pacing:
+            ambiguous.add(p.video_id)
+        if not prior or perf.produced_at > prior[0]:
+            observed = _date(p.first_day) if p.first_day else None
+            sample = _Sample(jid, pacing, _metric(p, "views"),
+                             _metric(p, "watch_time"), p.window_days,
+                             observed if observed is not None else perf.produced_at)
+            sample.video_id = p.video_id
+            last = _date(p.last_day) if p.last_day else None
+            sample.dated = (observed is not None and last is not None
+                            and round((last - observed) / 86400) + 1 == p.window_days
+                            and last <= time.time())
+            seen[p.video_id] = (perf.produced_at, sample)
+    out = [v[1] for key, v in seen.items() if key not in ambiguous]
+    out.sort(key=lambda s: (s.at, s.job_id))
     return out
 
 
@@ -243,6 +263,17 @@ def _group(rows: list[_Sample]) -> dict:
     for r in rows:
         out.setdefault(r.pacing, []).append(r)
     return out
+
+
+def _interval(treatment, control):
+    """Repeatable percentile bootstrap on the two training arms, never holdout."""
+    rng = random.Random(1214)
+    a = [s.views for s in treatment]
+    b = [s.views for s in control]
+    differences = sorted(
+        sum(rng.choices(a, k=len(a))) / len(a) - sum(rng.choices(b, k=len(b))) / len(b)
+        for _ in range(2000))
+    return round(differences[49], 5), round(differences[1949], 5)
 
 
 def compare(samples: list[_Sample]) -> CohortFinding | None:
@@ -292,6 +323,7 @@ def compare(samples: list[_Sample]) -> CohortFinding | None:
         dimension="pacing", metric="views",
         treatment=treatment, control=control,
         lift=lift, effect=round(abs(lift - 1.0), 4),
+        view_difference_ci95=_interval(groups[treatment.value], groups[control.value]),
         holdout_videos=len(held), holdout_lift=hl, holdout_agrees=agrees)
 
 
@@ -412,7 +444,7 @@ def _configurable() -> list[ConfigTarget]:
     return out
 
 
-def _approval(job_id: str) -> tuple[bool, str]:
+def _approval(job_id: str, evidence_key: str = "") -> tuple[bool, str]:
     """Whether a person has approved a finding for this job, and who.
 
     Never inferred and never defaulted. `AT_LEARNING_AUTO_APPROVE` exists
@@ -422,7 +454,7 @@ def _approval(job_id: str) -> tuple[bool, str]:
     the word, not a human's name.
     """
     import os
-    if _approved_here(job_id):
+    if _approved_here(job_id, evidence_key):
         return True, "operator"
     if os.environ.get("AT_LEARNING_AUTO_APPROVE") == "1":
         return True, "auto_dev_override"
@@ -432,16 +464,16 @@ def _approval(job_id: str) -> tuple[bool, str]:
 _APPROVALS: set = set()
 
 
-def approve(job_id: str) -> bool:
+def approve(job_id: str, evidence_key: str = "") -> bool:
     """Record an operator's approval. Returns False if already given."""
-    if job_id in _APPROVALS:
+    if (job_id, evidence_key) in _APPROVALS:
         return False
-    _APPROVALS.add(job_id)
+    _APPROVALS.add((job_id, evidence_key))
     return True
 
 
-def _approved_here(job_id: str) -> bool:
-    return job_id in _APPROVALS
+def _approved_here(job_id: str, evidence_key: str = "") -> bool:
+    return (job_id, evidence_key) in _APPROVALS
 
 
 def _gates(h: LearningHistory,
@@ -524,7 +556,7 @@ def _gates(h: LearningHistory,
             # be wide enough.
             observed=("no sample has a publication date - nothing was "
                       "published" if not u else
-                      f"the widest export covers {h.window_days} day(s)"
+                      f"the evidence spans {h.window_days} day(s)"
                       + ("" if h.window_days else
                          "; the export carries no MIN(date)/MAX(date), so "
                          "no span can be read from it")),
@@ -545,24 +577,18 @@ def _gates(h: LearningHistory,
         LearningGate(
             gate="practical_effect",
             state=("not_evaluated" if finding is None
-                   else "passed" if finding.effect >= MIN_EFFECT
+                   else "passed" if (finding.effect >= MIN_EFFECT
+                                     and finding.view_difference_ci95
+                                     and finding.view_difference_ci95[0] > 0)
                    else "failed"),
             required=(f"a difference of at least {MIN_EFFECT:.0%} of the "
                       f"baseline, with a bootstrap confidence interval that "
                       f"excludes zero"),
-            # The confidence interval is NOT computed. The size of the
-            # difference is, and it is reported as exactly that - a lift,
-            # measured over two groups - rather than dressed up as a
-            # result with statistics behind it that nobody ran.
             observed=("no effect was measured, so none is claimed"
                       if finding is None else
-                      "%s mean views %s vs %s %s: lift %s (%.0f%% of the "
-                      "baseline); no confidence interval is computed"
-                      % (finding.treatment.value,
-                         _fmt(finding.treatment.mean_views),
-                         finding.control.value,
-                         _fmt(finding.control.mean_views),
-                         _fmt(finding.lift), finding.effect * 100)),
+                      f"{finding.treatment.value} vs {finding.control.value}: "
+                      f"lift {finding.lift:.3f}; 95% bootstrap interval for the "
+                      f"difference in views: {finding.view_difference_ci95}"),
             threshold_from="policy"),
         LearningGate(
             gate="human_approval",
@@ -592,7 +618,8 @@ def _inputs(performance: PerformanceAnalysis | None,
             kind="PerformanceAnalysis", role="outcome",
             summary=(f"status {performance.status}: "
                      + ", ".join(performance.reasons)),
-            why=("the only outcome there could be - and it is unavailable, "
+            why=("Measured, linked upload" if performance.status == "measured" else
+                 "the only outcome there could be - and it is unavailable, "
                  "so there is nothing to learn from")))
     if strategy is not None:
         out.append(LearningInput(
@@ -650,13 +677,28 @@ class LearningAgent(Agent):
                   keys=[t.key for t in configurable])
         inputs = _inputs(performance, strategy, plan, critic, publishing)
 
+        # Store counts alone do not change when views or approvals change.
+        samples = _samples(ctx.store, ctx.job.job_id) if history.usable_samples else []
+        # Do not compare a week's worth of views to lifetime totals.
+        groups = {}
+        for sample in samples:
+            if sample.dated:
+                groups.setdefault(sample.window, []).append(sample)
+        samples = max(groups.values(), key=len, default=[])
+        evidence_key = self.hash_inputs(
+            "learning-v3", THRESHOLDS,
+            [(s.job_id, s.video_id, s.pacing, s.views, s.watch, s.window, s.at)
+             for s in samples])
+        approved, approver = _approval(ctx.job.job_id, evidence_key)
         inputs_hash = self.hash_inputs(
-            ctx.job.job_id, history.model_dump(),
+            ctx.job.job_id, history.model_dump(), evidence_key, approved, approver,
             [i.model_dump() for i in inputs],
             [t.model_dump() for t in configurable], THRESHOLDS)
         cached = ctx.store.get_by_inputs(ctx.job.job_id, "Learning",
                                          inputs_hash, Learning)
-        if cached is not None:
+        # Never silently return a superseded report after a link is changed or removed.
+        if cached is not None and cached.revision == ctx.store.next_revision(
+                ctx.job.job_id, "Learning") - 1:
             span.cache(1)
             span.note("reusing the learning report: the history, this job's "
                       "inputs and the configuration are unchanged")
@@ -668,14 +710,22 @@ class LearningAgent(Agent):
         # there was nothing to compare, which is an answer, not a failure.
         finding = None
         if history.usable_samples >= MIN_HISTORY:
-            finding = compare(_samples(ctx.store, ctx.job.job_id))
+            finding = compare(samples) if len(samples) >= MIN_HISTORY else None
+            if len(samples) < MIN_HISTORY:
+                history = history.model_copy(update={
+                    "usable_samples": len(samples),
+                    "samples_needed": MIN_HISTORY - len(samples)})
             span.tool("learning.compare_cohorts",
                       dimension=finding.dimension if finding else None,
                       lift=finding.lift if finding else None,
                       holdout_agrees=finding.holdout_agrees if finding
                       else None)
 
-        approved, approver = _approval(ctx.job.job_id)
+        # A collection of mature day-7 snapshots can span months even
+        # when no individual video has a 30-day measurement window.
+        if len(samples) >= MIN_HISTORY:
+            span_days = int(round((samples[-1].at - samples[0].at) / 86400)) + 1
+            history = history.model_copy(update={"window_days": span_days})
         gates = _gates(history, finding, approved, approver)
         span.tool("learning.evaluate_gates",
                   failed=[g.gate for g in gates if g.state == "failed"],
@@ -692,11 +742,14 @@ class LearningAgent(Agent):
             finding=finding if (finding is not None and any(
                 g.gate == "practical_effect" and g.state == "passed"
                 for g in gates)) else None,
-            approved_by=approver if approved else "",
+            approved_by=approver if approved else "", evidence_key=evidence_key,
             performance_status=performance.status if performance else None,
             history=history, gates=gates, inputs=inputs,
             configurable=configurable,
-            next_steps=self._next_steps(performance, history, configurable),
+            next_steps=(["Approved evidence is available to the next edit."] if passed_all
+                        else ["Review the proposed pacing comparison before approval."]
+                        if finding and all(g.state == "passed" for g in gates[:-1])
+                        else self._next_steps(performance, history, configurable)),
             limitations=self._limitations(configurable))
 
         if passed_all:
@@ -742,9 +795,9 @@ class LearningAgent(Agent):
                      f"least {MIN_METRIC_AGE_DAYS} days after publication "
                      f"and spanning {MIN_WINDOW_DAYS}+ days - "
                      f"{h.usable_samples} exist")
-        steps.append("Both missing links come first: publishing (see the "
-                     "publishing plan) and reading performance (see the "
-                     "performance report) - neither exists in this project")
+        steps.append("Link each published YouTube video ID to its actual production, "
+                     "then refresh the matching analytics export. Only unique videos "
+                     "with mature comparable windows and recorded pacing are compared.")
         if configurable:
             steps.append("Configuration stays as it is ("
                          + ", ".join(t.key for t in configurable)
@@ -755,8 +808,8 @@ class LearningAgent(Agent):
     @staticmethod
     def _limitations(configurable: list[ConfigTarget]) -> list[str]:
         return [
-            "nothing was learned: no video has a measured outcome, so the "
-            "data gates fail and the rest cannot be evaluated",
+            "Only mature, distinct uploads paired with a reasoned pacing decision "
+            "can support a comparison. A render score is not audience data.",
             f"the gate's numbers are thresholds, not findings: {MIN_COHORT} "
             f"per cohort and a {MIN_WINDOW_DAYS}-day range from the "
             f"architecture, metrics {MIN_METRIC_AGE_DAYS} days old from its "
@@ -777,32 +830,33 @@ class LearningAgent(Agent):
         h = p.history
         out = [Decision(
             what="Outcome data",
-            chose=(f"none usable - {h.usable_samples} of "
+            chose=(("none usable - " if not h.usable_samples else "")
+                   + f"{h.usable_samples} non-zero reports of "
                    f"{h.performance_reports} performance report(s) across "
                    f"{h.jobs_in_store} job(s)"),
             why=((f"this job's performance is {performance.status} ("
                   + ", ".join(performance.reasons) + ")")
                  if performance else "this job has no performance report")
-                + "; a performance report is the only outcome there is, and "
-                  "every one in the store is unavailable - read from the "
-                  "store on this run, not assumed",
+                + "; measured outcomes only, not editorial predictions",
             decided_by="measurement", confidence=1.0)]
 
         out.append(Decision(
             what="Learning gate",
-            chose=(f"closed - {len(p.failed_gates)} failed, "
+            chose="approved" if p.learned else (f"closed - {len(p.failed_gates)} failed, "
                    f"{len(p.unevaluated_gates)} not evaluated"),
-            why=("; ".join(f"{g.gate}: {g.observed}" for g in p.gates
+            why="All gates passed" if p.learned else ("; ".join(f"{g.gate}: {g.observed}" for g in p.gates
                            if g.state == "failed")[:300]),
             decided_by="policy", confidence=1.0))
 
         out.append(Decision(
             what="What was learned",
-            chose="nothing - no insight, no proposal",
-            why=("insufficient data; returning nothing is the correct result "
+            chose=("approved pacing evidence" if p.learned else
+                   "pacing comparison pending validation" if p.finding else
+                   "nothing - no insight, no proposal"),
+            why=as_guidance(p) if p.learned else ("insufficient data; returning nothing is the correct result "
                  "- a pattern drawn from no outcomes would be invented, and "
                  "even with outcomes a correlation is not a cause"),
-            decided_by="fallback", confidence=1.0))
+            decided_by="measurement" if p.learned else "fallback", confidence=1.0))
 
         pre = [i.kind for i in p.inputs if i.role == "pre_publication"]
         out.append(Decision(
@@ -815,7 +869,8 @@ class LearningAgent(Agent):
 
         out.append(Decision(
             what="Configuration",
-            chose="unchanged - nothing proposed, nothing applied",
+            chose=("unchanged - evidence available as guidance" if p.learned else
+                   "unchanged - nothing proposed, nothing applied"),
             why=("Learning may only ever PROPOSE a configuration change ("
                  + (", ".join(t.key for t in p.configurable) or "none")
                  + "), for an operator to approve; it has no path to code "
@@ -825,3 +880,106 @@ class LearningAgent(Agent):
 
 
 __all__ = ["LearningAgent"]
+
+
+# Editing feedback has no route to the audience cohorts or approval ledger.
+# Read existing records directly so even jobs held before rendering can teach
+# later jobs. No new agent, extra model call or duplicate persistent record.
+_EDIT_HINTS = {
+    "hook": "Open on a visible change or unusual object, not a generic title.",
+    "suspense": "Hide the answer, not the hands doing the work. Ask about a later change.",
+    "progression": "Each cut needs a new build state. Remove repeated handling.",
+    "pace": "Enter just before contact and cut after release; skip idle holds.",
+    "payoff": "Choose the clearest demonstration first, then write a promise it proves.",
+    "continuity": "Follow one component in time order; show the intermediate fit.",
+    "variety": "Alternate a useful detail and wider context, not duplicate angles.",
+    "model_visible": "Keep the part and joint in frame after hands move away.",
+}
+
+
+def _edit_evidence(store, exclude, orientation):
+    """One usable assessment per previous job, scoped to this store and format."""
+    import json
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    path = getattr(store, "db_path", None)
+    if not isinstance(path, (str, Path)) or not Path(path).is_file():
+        return {}
+    if orientation not in ("horizontal", "vertical"):
+        return {}
+    history = {}
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",
+                                     uri=True, timeout=1)) as db:
+            has_traces = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='traces'"
+            ).fetchone()
+            rows = db.execute(
+                "SELECT job_id,artifact_id,payload,trace_id FROM artifacts "
+                "WHERE kind='EditPlan' AND job_id<>? AND degraded=0 "
+                "ORDER BY produced_at DESC LIMIT 160", (exclude,))
+            for job, plan_id, payload, trace_id in rows:
+                if len(history) >= 24:
+                    break
+                if job in history:
+                    continue
+                try:
+                    plan = json.loads(payload)
+                    w, h = plan["canvas"]
+                    if (w > h) != (orientation == "horizontal") or w == h:
+                        continue
+                    shots = plan["segments"]
+                    if len(shots) < 2:
+                        continue
+                    grades = {}
+                    visual = db.execute(
+                        "SELECT payload FROM artifacts WHERE job_id=? AND kind='VisualReview' "
+                        "AND degraded=0 ORDER BY revision DESC LIMIT 1", (job,)).fetchone()
+                    if visual:
+                        review = json.loads(visual[0])
+                        seen = review.get("shots") or []
+                        # Never attribute a different revision's results to this cut.
+                        if (review.get("reviewed") is True and len(seen) == len(shots)
+                                and all(all(a[k] == b[k] for k in ("clip_id", "start", "end"))
+                                        for a, b in zip(seen, shots))):
+                            grades = {key: value for key, value in review.get("ratings", {}).items()
+                                      if key in _EDIT_HINTS and type(value) in (int, float)
+                                      and 0 <= value <= 100}
+                    if has_traces:
+                        trace = db.execute(
+                            "SELECT tool_calls FROM traces WHERE job_id=? AND trace_id=? "
+                            "AND status='ok'", (job, trace_id)).fetchone()
+                        for entry in json.loads(trace[0]) if trace else []:
+                            if (entry.get("tool") != "creative.review" or
+                                    entry.get("plan_id") != plan_id):
+                                continue
+                            for key, value in (entry.get("scores") or {}).items():
+                                if (key in _EDIT_HINTS and type(value) in (int, float)
+                                        and 0 <= value <= 10):
+                                    grades.setdefault(key, 10 * value)
+                    if grades:
+                        history[job] = grades
+                except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+                    continue
+    except (OSError, sqlite3.Error):
+        return {}
+    return history
+
+
+def editorial_guidance(store, exclude, orientation):
+    """Advisory QA signals, never viewer data or a change to scoring rules."""
+    history = _edit_evidence(store, exclude, orientation)
+    weaknesses = []
+    for key, tip in _EDIT_HINTS.items():
+        scores = [row[key] for row in history.values() if key in row]
+        low = sum(score < 70 for score in scores)
+        if low and low * 2 >= len(scores):
+            weaknesses.append((low, -sum(scores) / len(scores), key,
+                               f"{key}: {low} of {len(scores)} below 70. {tip}"))
+    if not weaknesses:
+        return ""
+    lines = [row[-1] for row in sorted(weaknesses, reverse=True)[:3]]
+    return ("\nINTERNAL EDIT QA ONLY (not viewer preferences or retention). "
+            "Apply only where the current footage supports it.\n" + "\n".join(lines) + "\n")

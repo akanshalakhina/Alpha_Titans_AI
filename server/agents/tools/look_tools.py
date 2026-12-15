@@ -36,6 +36,7 @@ cut stage applies to that shot alone.
 from __future__ import annotations
 
 import os
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -104,6 +105,214 @@ def grade(m: dict | None) -> tuple[str, dict]:
     return f, {"y": y, "sat": sat, "lift": round(lift, 3), "saturation": s}
 
 
+
+def plan_detail(row, display, canvas, crop=None):
+    """Convert three source-frame boxes into one safe camera move.
+
+    Reject unreliable targets instead of chasing a passing hand. The crop
+    coordinates used here match the cut stage: crop first, then look, then
+    resizing, captions and logo. Coordinates never come from a filter string.
+    """
+    from ..artifacts import DetailMove
+    if not (_on("AT_DETAIL_CAMERA") and _on("AT_ZOOM")):
+        return None
+    label = row.get("part")
+    boxes = row.get("detail")
+    if (row.get("clear") is not True or not display
+            or not isinstance(label, str) or not label.strip()
+            or len(label) > 36 or not isinstance(boxes, list) or len(boxes) != 3):
+        return None
+    if re.search(r"\b(hand|hands|wrist|finger|arm|table|face|background)\b", label, re.I):
+        return None
+    if not all(isinstance(b, list) and len(b) == 4 and all(
+            type(v) in (float, int) and 0 <= v <= 100 for v in b) for b in boxes):
+        return None
+    w, h = display
+    cw, ch, ox, oy = crop or (w, h, 0, 0)
+    if min(cw, ch, w, h) <= 0:
+        return None
+    if not crop and (w > h) != (canvas[0] > canvas[1]):
+        return None  # not sure how much a centre-fill would take away
+    points = []
+    extent = 0
+    for left, top, right, bottom in boxes:
+        x1, x2 = [(x * w / 100 - ox) / cw for x in (left, right)]
+        y1, y2 = [(y * h / 100 - oy) / ch for y in (top, bottom)]
+        if min(x2 - x1, y2 - y1) < 0.035 or min(x1, y1) < 0 or max(x2, y2) > 1:
+            return None
+        extent = max(extent, x2 - x1, y2 - y1)
+        points.append((round((x1 + x2) / 2, 4), round((y1 + y2) / 2, 4)))
+    travel = max(math.dist(a, b) for a, b in zip(points, points[1:]))
+    if travel > 0.29:
+        return None
+    # Moving subjects need breathing room. Avoid blowing up a small source.
+    limit = 1.50 if not crop else 1.31
+    resolution = min(1.55, 1 + min(cw, ch) / 2200)
+    zoom = min(limit, resolution, 1 / (extent + travel * 0.65 + 0.15))
+    if zoom < 1.12:
+        return None
+    peak = {"early": 0.25, "middle": 0.5, "late": 0.75}.get(str(row.get("when")), 0.5)
+    return DetailMove(part=label.strip(), centres=tuple(points), zoom=round(zoom, 3),
+                      peak=peak)
+
+
+def guard_framing(display, canvas, box, move, crop, margin=0.065):
+    """Constrain both crops and camera moves to the complete model, not the
+    smaller featured component. Without reliable extents, show the whole source.
+    All measurements are in display coordinates after source rotation.
+    """
+    if (not display or not isinstance(box, (list, tuple)) or len(box) != 4
+            or not all(type(v) in (float, int) and 0 <= v <= 100 for v in box)):
+        return None, None
+    w, h = display
+    if min(w, h) <= 0:
+        return None, None
+    l, t, r, b = [v / 100 for v in box]
+    if r-l < 0.05 or b-t < 0.05:
+        return None, None
+    left, top = max(0.0, l-margin), max(0.0, t-margin)
+    right, bottom = min(1.0, r+margin), min(1.0, b+margin)
+    # Plan a static envelope for the complete movement. If a detail required
+    # more room, widen rather than panning past an end of the model.
+    old_w, old_h, old_x, old_y = crop or (w, h, 0, 0)
+    new_crop = None
+    if crop and (w > h) == (canvas[0] > canvas[1]):
+        # An optional punch-in remains valid only if it contains the whole
+        # padded subject, including the tips of moving attachments.
+        if (0 <= old_x <= left*w and right*w <= old_x + old_w <= w
+                and 0 <= old_y <= top*h and bottom*h <= old_y + old_h <= h):
+            new_crop = crop
+    if w > h and canvas[0] < canvas[1]:
+        x0 = max(0, math.floor(left*w/2)*2)
+        x1 = min(w, math.ceil(right*w/2)*2)
+        # Leave some travel for a controlled push; the tightest framing
+        # must still include the entire padded box at peak magnification.
+        travel = 1.18 if move else 1.0
+        width = min(w, max(math.ceil((x1-x0)*travel/2)*2,
+                           math.ceil(h*canvas[0]/canvas[1]/2)*2))
+        x0 = max(0, min(x0 - ((width-(x1-x0))//4)*2, (w-width)//2*2))
+        if width < w-2 and x0+width >= right*w:
+            new_crop = (width, h, x0, 0)
+    cw, ch, ox, oy = new_crop or (w, h, 0, 0)
+    if move is None:
+        return None, new_crop
+    guard = (max(0.0, (left*w-ox)/cw), max(0.0, (top*h-oy)/ch),
+             min(1.0, (right*w-ox)/cw), min(1.0, (bottom*h-oy)/ch))
+    limit = min(move.zoom, 1 / max(guard[2]-guard[0], guard[3]-guard[1]))
+    if limit < 1.06:
+        return None, new_crop
+    centres = []
+    for i, (x, y) in enumerate(move.centres):
+        at = old_x if not move.pan else (w-old_w)*move.pan[i]
+        cx, cy = (x*old_w + at - ox)/cw, (y*old_h + old_y - oy)/ch
+        if not (0 <= cx <= 1 and 0 <= cy <= 1):
+            return None, new_crop
+        centres.append((cx, cy))
+    return move.model_copy(update={"centres": tuple(centres), "pan": None,
+                                   "zoom": math.floor(limit*10000)/10000,
+                                   "guard": guard}), new_crop
+
+
+def pan_filter(xs, crop, frames):
+    """Ease between three measured horizontal crop offsets on a portrait cut."""
+    a, b, c = [max(0, min(1, float(v))) for v in xs]
+    w, h, _, _ = crop
+    n = max(1, frames - 1)
+    t = f"(n/{n})"
+    x = (f"{a:.5f}+({(b-a)/2:.5f})*(1-cos(PI*clip(({t}-0.10)/0.40,0,1)))"
+         f"+({(c-b)/2:.5f})*(1-cos(PI*clip(({t}-0.50)/0.37,0,1)))")
+    return f"crop={int(w)}:{int(h)}:x='(iw-ow)*({x})':y=0"
+
+
+def focus_filter(move, frames):
+    """Ease in, hold at the part and ease back before the crossfade.
+
+    Perspective with a rectangular source region supports subpixel motion
+    without zoompan's integer rounding jitter. Never skew or rotate the model.
+    """
+    from ..artifacts import DetailMove
+    move = DetailMove.model_validate(move)
+    n = max(1, frames - 1)
+    position = f"(on/{n})"
+    peak = move.peak
+    first = max(0.02, peak - 0.43)
+    last = min(0.97, peak + 0.43)
+    rise = max(0.12, peak - first - 0.065)
+    fall = max(0.12, last - peak - 0.065)
+    ease_in = f"(0.5-0.5*cos(PI*clip(({position}-{first:.3f})/{rise:.3f},0,1)))"
+    ease_out = f"(0.5+0.5*cos(PI*clip(({position}-{peak+0.065:.3f})/{fall:.3f},0,1)))"
+    removed = f"({1 - 1 / move.zoom:.6f}*{ease_in}*{ease_out})"
+
+    def edges(axis, dimension):
+        a, b, c = (xy[axis] for xy in move.centres)
+        # Smoothly interpolate the three selected positions around the peak.
+        centre = (f"({a:.5f}+({(b-a)/2:.5f})*(1-cos(PI*clip(({position}-{peak-0.15:.3f})/0.15,0,1)))"
+                  f"+({(c-b)/2:.5f})*(1-cos(PI*clip(({position}-{peak:.3f})/0.15,0,1))))")
+        # Move the detail toward the centre without ever showing a border.
+        low, high = "0", removed
+        if move.guard:
+            # For every frame, x <= protected left and x+width >= protected right.
+            lo, hi = move.guard[axis], move.guard[axis+2]
+            low = f"max(0,{hi:.9f}-1+{removed})"
+            high = f"min({lo:.9f},{removed})"
+        offset = f"clip({removed}*(1.9*{centre}-0.45),{low},{high})"
+        return f"{dimension}*{offset}", f"{dimension}*(1-{removed}+{offset})"
+
+    left, right = edges(0, 'W')
+    top, bottom = edges(1, 'H')
+    return (f"perspective=x0='{left}':y0='{top}':x1='{right}':y1='{top}':"
+            f"x2='{left}':y2='{bottom}':x3='{right}':y3='{bottom}':"
+            "eval=frame:interpolation=linear")
+
+
+def light_balance(path, start, end, move=None, crop=None):
+    """One tonal curve per cut: expose the subject, preserving bright bricks.
+    Five measurements are pooled so hands cannot make the lighting flicker.
+    """
+    import numpy as np
+    dur = max(0.2, end - start)
+    region = ("crop=%d:%d:%d:%d," % tuple(crop)) if crop else ""
+    cmd = [_ffmpeg(), '-v', 'error', '-nostdin', '-threads', '2', '-ss', f'{start:.3f}',
+           '-t', f'{dur:.3f}', '-i', str(path), '-an', '-frames:v', '5', '-vf',
+           f'fps={5 / dur:.6f},{region}scale=160:90,format=rgb24', '-f', 'rawvideo', '-']
+    try:
+        raw = subprocess.check_output(cmd, timeout=45, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not raw or len(raw) % (160 * 90 * 3):
+        return None
+    pixels = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 90, 160, 3).astype('float32') / 255
+    luma = pixels @ np.array([0.2126, 0.7152, 0.0722])
+    levels = []
+    for i, plane in enumerate(luma):
+        x, y = move['centres'][round(i * 2 / max(1, len(luma)-1))] if move else (0.5, 0.5)
+        patch = plane[max(0, int(y*90)-20):int(y*90)+20,
+                      max(0, int(x*160)-32):int(x*160)+32]
+        levels.append(float(np.median(patch)))
+    subject = float(np.median(levels))
+    middle = float(np.median(luma))
+    highlight = float(np.percentile(luma, 97))
+    # Lift the midtones in dark scenes, roll off hot highlights. No exposure
+    # increase for frames where highlights are already near clipping.
+    lift = max(-0.035, min(0.085, (0.48 - (0.65*subject + 0.35*middle)) * 0.34))
+    bright = max(0.0, min(0.04, (highlight - 0.87)*0.4))
+    shadow = 0.152 + 0.68 * lift
+    mid = 0.505 + lift
+    high = 0.834 + min(lift, 0.024) - bright
+    curve = f"curves=all='0/0.012 0.16/{shadow:.4f} 0.5/{mid:.4f} 0.82/{high:.4f} 1/0.986'"
+    # Correct a mild colour cast only if the shot contains enough near-grey pixels.
+    neutral = pixels[(luma > 0.48) & (luma < 0.9) & (np.ptp(pixels, axis=3) < 0.125)]
+    if len(neutral) >= 1000:
+        med = np.median(neutral, axis=0)
+        gains = np.clip((np.mean(med) - med) * 0.35, -0.026, 0.026)
+        curve += (f",colorbalance=rm={gains[0]:.4f}:gm={gains[1]:.4f}:"
+                  f"bm={gains[2]:.4f}:pl=1")
+    sat = 1.04 if float(np.mean(np.ptp(pixels, axis=3))) > 0.20 else 1.10
+    curve += f",eq=saturation={sat},unsharp=5:5:0.32:5:5:0.0"
+    return curve, {"subject": round(subject, 3), "lift": round(lift, 3),
+                   "highlight": round(highlight, 3), "saturation": sat}
+
+
 def timelapse(segs: list[dict], clip_len: dict[str, float],
               steady: dict[str, list[tuple[float, float]]] | None = None
               ) -> dict[int, tuple[float, float]]:
@@ -128,7 +337,7 @@ def timelapse(segs: list[dict], clip_len: dict[str, float],
         if pos - 1 in taken or pos + 1 in taken:
             continue
         s = segs[pos]
-        if s.get("checked"):
+        if s.get("checked") or s.get("detail_move"):
             # 13 Dec: a 5.5s close-up the shot check had passed became a 3x
             # pan over 16.5s of source, mostly an empty table
             continue
@@ -186,14 +395,16 @@ def _stillest(clip: dict | None, a: float, b: float, span: float) -> float:
     return round(min(max(at, a), b - span), 2)
 
 
-def glimpse(segs: list[dict], clips: list[dict] | None = None) -> dict | None:
+def glimpse(segs: list[dict], clips: list[dict] | None = None,
+            caption: str = "") -> dict | None:
     """The brief's opening: "show a glimpse of the finished model".
 
     Puts the calmest GLIMPSE_S seconds of the reveal shot first (the model
     standing, hands away). The time comes
     out of the first shot (GLIMPSE_S minus one crossfade, because the extra
     join overlaps), so the video is exactly as long as planned and every
-    later cut lands where the music expects it."""
+    later cut lands where the music expects it. `caption` is the editing
+    director's hook line; without one the glimpse says GLIMPSE_CAPTION."""
     if len(segs) < 3 or any(s.get("index") == GLIMPSE_INDEX for s in segs):
         return None
     first = segs[0]
@@ -213,7 +424,7 @@ def glimpse(segs: list[dict], clips: list[dict] | None = None) -> dict | None:
     g.update(start=at, end=round(at + GLIMPSE_S, 2),
              duration=GLIMPSE_S, score=0.0, slowmo=False, mean_ydif=0.0,
              reason="opening glimpse of the finished build",
-             index=GLIMPSE_INDEX, caption=GLIMPSE_CAPTION)
+             index=GLIMPSE_INDEX, caption=caption or GLIMPSE_CAPTION)
     first["start"] = round(first["start"] + trim, 2)
     first["duration"] = round(first["end"] - first["start"], 2)
     segs.insert(0, g)
@@ -263,16 +474,42 @@ def finish(manifest: dict, *, long_form: bool) -> dict:
                 kind = "push"                      # push in on the reveal
             elif 0 < pos and s["index"] not in sped and pos % 4 == 2:
                 kind = "close"                     # a close-up now and then
-            if kind and not s.get("crop"):
+            # A generic centre zoom must never compete with a directed move.
+            if kind and not s.get("crop") and not s.get("detail_move") and not s.get("checked"):
                 s["zoom"] = kind
                 report["zoom"].append({"index": s["index"], "zoom": kind})
-    g = (glimpse(segs, manifest.get("clips")) if long_form
-         and _on("AT_GLIMPSE") else None)
+    hook = str(manifest.get("hook_text") or "").strip()
+    # Never replace the reviewed opening with a still from a different shot.
+    planned_opening = bool(segs and segs[0].get("checked"))
+    g = (glimpse(segs, manifest.get("clips"), caption=hook) if long_form
+         and not planned_opening and _on("AT_GLIMPSE") else None)
     if g:
         report["glimpse"] = g
-    if _on("AT_LOOK") and str(src) not in ("", ".") and src.is_dir():
-        for s in segs:
-            f, why = grade(measure(src / s["clip"], s["start"], s["end"]))
-            s["look"] = f
+    elif hook and segs and not segs[0].get("caption"):
+        # no glimpse to carry it: the hook line goes on the first shot
+        segs[0]["caption"] = hook
+    if hook:
+        report["hook_text"] = hook
+    for s in segs:
+        chain = []
+        move = s.get("detail_move")
+        if move and _on("AT_ZOOM") and _on("AT_DETAIL_CAMERA"):
+            frames = round(s["duration"] * 30)
+            if move.get("pan") and s.get("crop"):
+                # Apply this crop once, dynamically, in the look stage.
+                crop = s.pop("crop")
+                chain.append(pan_filter(move["pan"], crop, frames))
+                s["orientation"] = "horizontal"
+            chain.append(focus_filter(move, frames))
+            report.setdefault("closeups", []).append({
+                "index": s["index"], "part": move["part"], "zoom": move["zoom"]})
+        if _on("AT_LOOK") and str(src) not in ("", ".") and src.is_dir():
+            path = src / s["clip"]
+            tuned = (light_balance(path, s["start"], s["end"], move, s.get("crop"))
+                     if _on("AT_CINEMA_LIGHT") else None)
+            f, why = tuned or grade(measure(path, s["start"], s["end"]))
+            chain.append(f)
             report["look"].append({"index": s["index"], **why})
+        if chain:
+            s["look"] = ",".join(chain)
     return report

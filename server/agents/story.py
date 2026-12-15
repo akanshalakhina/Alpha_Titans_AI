@@ -63,7 +63,7 @@ from .tools.untrusted import screen_problem
 from .trace import TraceSpan
 from .tools.llm_tools import prefer_for
 
-PROMPT_VERSION = "story-prompt-v2"
+PROMPT_VERSION = "story-prompt-v4-action-sequence"
 MAX_BEATS = 10
 MAX_LIST = 8
 
@@ -81,6 +81,21 @@ and how it ends. You do NOT decide how it is cut - someone else owns that.
 {research}
 YOUR TASK
 Turn the brief into a narrative sequence over the clips available.
+- Prioritize time-ordered observations showing contact, release and the
+  result. Contact is not proof of a connection. A hand-driven test never
+  proves powered motion. Prefer a clear before/action/after sequence over
+  generic handling. A timed action beats a conflicting overview summary.
+- Match the hook to a payoff the audience can actually see. If a functional
+  test is missing, promise a visual transformation, not a test result.
+- Build the middle as cause and effect: loose part, hands attaching it,
+  changed model. Vary wide views with details of the part being attached.
+  A hand fitting a part is a story step; vague handling is not. Keep a
+  visible action when hands are present. Omit uncertain filler.
+- Use the numbered moment_ref whenever possible. Use each moment once.
+  Never repeat the same still as both payoff and ending. If the reveal is
+  the last useful moment, make that single ending the payoff as well.
+- In narrative, name the visible part and action using concrete, short
+  phrases suitable for captions. Do not put editing directions in them.
 
 RULES - these are checked after you reply, not taken on trust
 - Use ONLY these clip ids: {names}
@@ -174,6 +189,10 @@ class StoryAgent(Agent):
         started = time.time()
         domain = (ctx.job.settings.domain or "").strip()
         ldesc = ctx.llm.describe()
+        from .learning import editorial_guidance
+        edit_notes = editorial_guidance(ctx.store, ctx.job.job_id, clip_set.orientation)
+        if edit_notes:
+            span.tool("learning.edit_guidance", source="internal_qa", notes=edit_notes)
 
         # What we ACTUALLY have, not what was passed in. A strategy flagged
         # insufficient is not a brief, and a vision artifact with nothing
@@ -190,10 +209,11 @@ class StoryAgent(Agent):
         # reading changes, never on the clock.
         inputs_hash = self.hash_inputs(
             domain, sorted(names), PROMPT_VERSION, ldesc.get("model"),
+            clip_set.orientation, clip_set.target_seconds,
             ldesc.get("provider"),
             self._strategy_digest(strategy),
             self._vision_digest(vision),
-            self._research_digest(research),
+            self._research_digest(research), edit_notes,
         )
         cached = ctx.store.get_by_inputs(ctx.job.job_id, "Story",
                                          inputs_hash, Story)
@@ -211,7 +231,7 @@ class StoryAgent(Agent):
                 why=(ldesc.get("why_disabled") or "no model configured"))
 
         prompt = self._build_prompt(clip_set, strategy, vision, research,
-                                    names)
+                                    names) + edit_notes
         span.tool("llm.complete_json", purpose="story",
                   strategy=s_ok, vision=v_ok, research=r_ok,
                   prompt_chars=len(prompt))
@@ -259,6 +279,10 @@ class StoryAgent(Agent):
         vertical = clip_set.orientation == "vertical"
         return PROMPT.format(
             strategy=self._strategy_section(strategy)
+            + ("\nShort: focus on one transformation. Go straight from the "
+               "puzzle to assembly and the visible result.\n" if vertical else
+               "\nLandscape: follow the assembly in order. Make every step "
+               "visually different and show the result of each addition.\n")
             + PB.section("story", vertical=vertical),
             vision=self._vision_section(vision, clip_set),
             research=self._research_section(research),
@@ -288,7 +312,8 @@ class StoryAgent(Agent):
                        if strategy.pacing_rationale else ""))
         if strategy.hook.clip_id or strategy.hook.description:
             bits.append("  %-11s%s%s" % (
-                "hook idea", strategy.hook.clip_id or strategy.hook.description,
+                "hook idea", " - ".join(t for t in (strategy.hook.clip_id,
+                                                     strategy.hook.description) if t),
                 f" ({strategy.hook.why})" if strategy.hook.why else ""))
         if strategy.grounded_points:
             bits.append("  points the video must land:")
@@ -327,7 +352,7 @@ class StoryAgent(Agent):
             if c.interesting_moments:
                 lines.append("     moments (reference these BY INDEX):")
                 lines += ["       [%d] %s" % (i, m.what)
-                          for i, m in enumerate(c.interesting_moments[:5])]
+                          for i, m in enumerate(c.interesting_moments[:12])]
             else:
                 lines.append("     moments:  none measured - use null")
         if vision.story:
@@ -370,6 +395,7 @@ class StoryAgent(Agent):
         beats, notes = self._beats(raw.get("beats"), known_urls, analysed,
                                    valid)
 
+        beats = self._distinct_moments(beats, notes)
         research_basis = sorted({u for b in beats for u in b.evidence_urls})
         vision_basis = sorted({b.clip_id for b in beats})
 
@@ -422,6 +448,24 @@ class StoryAgent(Agent):
             confidence=confidence,
             live=True, model=ldesc.get("model"))
         return payload, notes
+
+    @staticmethod
+    def _distinct_moments(beats, notes):
+        """Do not confuse repeat use of a clip with a repeated source moment."""
+        kept, seen = [], {}
+        for beat in beats:
+            key = (beat.clip_id, beat.moment_ref)
+            if beat.moment_ref is not None and key in seen:
+                prior = kept[seen[key]]
+                # A deliberate bookend may revisit a teaser once. Never add
+                # another slot for an identical payoff or trailing still.
+                if not (prior.role == "hook" and beat.role in ("payoff", "ending")):
+                    notes.append(f"beat {beat.index} repeats moment from beat {prior.index}; omitted")
+                    continue
+            if beat.moment_ref is not None:
+                seen[key] = len(kept)
+            kept.append(beat.model_copy(update={"index": len(kept) + 1}))
+        return kept
 
     @staticmethod
     def _beats(raw, known_urls: set, analysed: dict, valid: set
@@ -618,7 +662,8 @@ class StoryAgent(Agent):
             "audience": strategy.audience, "objective": strategy.objective,
             "pacing": strategy.pacing,
             "direction": strategy.narrative_direction,
-            "hook": strategy.hook.clip_id,
+            "hook": (strategy.hook.clip_id, strategy.hook.description, strategy.hook.why),
+            "engagement": strategy.engagement_strategy,
             "points": sorted(k.point for k in strategy.grounded_points),
             "order": list(strategy.ordered_clips),
             "insufficient": strategy.insufficient_signal,
@@ -629,7 +674,7 @@ class StoryAgent(Agent):
         if vision is None:
             return None
         return sorted((c.clip_id, c.summary, tuple(c.subjects),
-                       tuple(m.what for m in c.interesting_moments))
+                       tuple((m.at, m.what) for m in c.interesting_moments))
                       for c in vision.analysed_clips)
 
     @staticmethod

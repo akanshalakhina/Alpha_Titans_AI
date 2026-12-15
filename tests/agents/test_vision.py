@@ -730,3 +730,122 @@ def test_a_bad_answer_on_one_clip_does_not_skip_the_others(director_ctx,
 
     assert len(calls) >= n_clips, (
         "a model that answered badly once is still worth asking again")
+
+# Dense timing for hands-on assembly. The LLM never supplies source times.
+
+def _temporal_strip():
+    from agents.tools.temporal import Strip
+    return Strip(tuple(i / 2 for i in range(12)), b"frames")
+
+
+def test_temporal_connection_requires_visible_release_and_later_proof():
+    from agents.tools.temporal import event_from
+    entry = {"part": "blue plate", "pickup": 2, "contact": 4,
+             "release": 6, "result": 8, "joined": True}
+    event = event_from(entry, _temporal_strip(), 6)
+    assert event.at == 1.5 and event.sequence.kind == "attachment"
+    assert event.sequence.release == 2.5 and event.sequence.result == 3.5
+    for key in ("release", "result", "joined"):
+        partial = event_from({**entry, key: None}, _temporal_strip(), 6)
+        assert partial.sequence.kind == "contact"
+        assert "not verified" in partial.what
+    for invalid in (0, -1, 13, True, 4.5, 'four', 6, 7):
+        assert event_from({**entry, "contact": invalid}, _temporal_strip(), 6) is None
+    assert event_from(entry, _temporal_strip(), 2) is None
+
+
+def test_temporal_manual_motion_is_not_motor_evidence():
+    from agents.tools.temporal import event_from
+    row = {"part": "yellow propeller", "motion": [3, 6], "drive": "hand"}
+    result = event_from(row, _temporal_strip(), 6)
+    assert result.sequence.kind == "manual_demo" and "by hand" in result.what
+    assert event_from({**row, "motion": [6, 3]}, _temporal_strip(), 6) is None
+    assert event_from({**row, "drive": "unclear"}, _temporal_strip(), 6) is None
+
+
+def test_temporal_window_preserves_result_and_respects_rejections():
+    from agents.tools.temporal import event_from, action_window
+    from conftest import make_clip_analysis
+    clip = make_clip_analysis('a.mov', duration=9)
+    event = event_from({"part": "green plate", "contact": 2, "release": 6,
+                        "result": 9, "joined": True}, _temporal_strip(), 9)
+    a, b, score, notes = action_window(clip, event, [], 6)
+    assert 0 <= a <= event.sequence.contact < event.sequence.result <= b <= 9
+    assert action_window(clip, event, [(1, 2)], 6) is None
+    assert action_window(clip, event, [], 3) is None
+
+
+def test_temporal_flat_or_empty_input_does_not_invent_activity():
+    from agents.tools.temporal import centres
+    assert centres([], [], 20, 3) == []
+    assert centres([0, 1, 2], [0, 0, 0], 12, 3) == []
+    times = [i/10 for i in range(1000)]
+    scores = [8 if 15 < t < 17 or 70 < t < 72 else 0.2 for t in times]
+    windows = centres(times, scores, 100, 2)
+    assert len(windows) == 2 and 15 <= windows[0] <= 18 and 70 <= windows[1] <= 73
+
+
+def test_temporal_decoder_measures_frames_before_downsampling(lively_clip):
+    from agents.tools.temporal import scan
+    strips, measured = scan(lively_clip, 6, 1)
+    assert measured == 180
+    assert len(strips) == 1 and len(strips[0].times) == 12
+    assert strips[0].times[0] >= 0 and strips[0].times[-1] < 6
+    assert strips[0].jpeg.startswith(b"\xff\xd8")
+
+
+def test_temporal_missing_rows_are_not_misattributed():
+    from agents.tools.temporal import label
+    from unittest.mock import Mock
+    model = Mock()
+    model.complete_json.return_value = ({"events": [{"part": "hub", "pickup": 1}]}, None)
+    events, reviewed, cost = label(model, Mock(), [_temporal_strip(), _temporal_strip()], 6)
+    assert not events and not reviewed
+
+
+def test_placement_needs_corroboration_for_same_time_range():
+    from agents.tools.temporal import event_from, verify_placements
+    from unittest.mock import Mock
+    strip = _temporal_strip()
+    first = event_from({"part": "yellow plate", "contact": 2, "release": 6,
+                        "result": 9, "joined": True}, strip, 6)
+    model = Mock()
+    for response in (None, {"contact": 1, "release": 2, "result": 3},
+                     {"contact": 2, "release": 6, "result": 6}):
+        model.complete_json.return_value = ({"verified": [response]}, None)
+        verified, _ = verify_placements(model, Mock(), [(first, strip)], 6)
+        assert verified == []
+    model.complete_json.return_value = ({"verified": [
+        {"contact": 2, "release": 6, "result": 8}]}, None)
+    verified, _ = verify_placements(model, Mock(), [(first, strip)], 6)
+    assert len(verified) == 1 and verified[0].sequence.result == 3.5
+
+
+def test_sequence_is_handed_to_editor_and_rewrite():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from agents import creative_hook
+    from agents.artifacts import VisionClip, ClipAnalysisSet
+    from agents.editing_director import EditingDirectorAgent
+    from agents.tools.temporal import event_from, merge
+    from conftest import make_clip_analysis
+    clip = make_clip_analysis("a.mov", duration=20)
+    clips = ClipAnalysisSet(clips=[clip], canvas=(1280, 720), orientation="horizontal", target_seconds=15)
+    moment = event_from({"part": "plate", "contact": 2, "release": 6,
+                         "result": 8, "joined": True}, _temporal_strip(), 20)
+    view = merge(VisionClip(clip_id=clip.clip_id), [moment], 600, 1)
+    vision = SimpleNamespace(for_clip=lambda _: view)
+    story = SimpleNamespace(beats=[
+        SimpleNamespace(index=1, role="hook", narrative="opening", clip_id=clip.clip_id, moment_ref=None),
+        SimpleNamespace(index=2, role="develop", narrative="placement", clip_id=clip.clip_id, moment_ref=0)])
+    request = {"segments": [{"clip_id": clip.clip_id, "beat_index": n, "target_seconds": 3}
+                            for n in (1,2)]}
+    def screen(*args, **kw):
+        return (10.0,13.0,5.0,[])
+    shots, _ = EditingDirectorAgent()._segments_from_proposal(
+        Mock(), clips, request, {}, screen=screen, vision=vision, story=story, cut_cap=6)
+    assert len(shots) == 2
+    assert shots[1].start <= moment.sequence.contact < moment.sequence.result <= shots[1].end
+    options = creative_hook.alternative_windows(SimpleNamespace(segments=shots[:1]), clips,
+                                                 {}, vision=vision)
+    assert any(s.reason.startswith("temporal:") for s, fresh in options.values() if fresh)

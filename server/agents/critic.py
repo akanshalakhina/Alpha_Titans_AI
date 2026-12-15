@@ -22,7 +22,7 @@ from .trace import TraceSpan
 DEFAULT_PASS_THRESHOLD = 80.0
 WEIGHTS = {"progression": 20, "shots_show_subject": 20, "pace": 15,
            "music_sync": 15, "first_3s_hook": 10, "continuity": 10,
-           "variety": 5, "payoff": 5, "hand_free": 10}
+           "variety": 5, "payoff": 5, "model_visible": 10}
 
 
 # Opening cap applied by a hook revision. Long openings on flat footage are the
@@ -73,12 +73,12 @@ class CriticAgent(Agent):
         if shots is not None:
             creative.append(shots)
             for dim in ("progression", "pace", "continuity", "variety", "payoff",
-                        "hand_free"):
+                        "model_visible"):
                 if dim in visual.ratings:
                     creative.append(CreativeCheck(
                         dimension=dim, score=visual.ratings[dim], confidence=0.65,
-                        evidence=("Share of each frame covered by hands or arms, "
-                                  "from sampled frames" if dim == "hand_free" else
+                        evidence=("Share of the model hidden behind hands or arms, "
+                                  "from sampled frames" if dim == "model_visible" else
                                   "Visual estimate from sampled frames and shot durations")))
         if (not measurements_only and render.beat_error_s is not None
                 and render.music_source == "generate"):
@@ -96,6 +96,7 @@ class CriticAgent(Agent):
         blocking = [t for t in technical
                     if not t.passed and t.severity == "blocking"]
         overall = self._overall(creative)
+        fixes = self._story_fixes(visual, plan) if overall < pass_threshold else {}
 
         # A blocking technical failure short-circuits: there is no point
         # scoring the hook of a file with corrupt frames.
@@ -135,10 +136,10 @@ class CriticAgent(Agent):
                 "is %d, so this goes to a human rather than looping"
                 % (overall, revision_count, max_revisions))
         elif (visual is not None and visual.reviewed and not weak
-              and not self._weak_opening(visual)):
+              and not fixes and not self._weak_opening(visual)):
             # Every shot passed the review and the opening is clear. The old
             # move here - "open on something livelier" - picks the opening by
-            # motion alone, and in build footage motion is hands (13 Dec: the
+            # motion alone, and in build footage motion is arms (13 Dec: the
             # Short fell from 63.6 to 58.1 doing it). Nothing is left that a
             # re-cut can fix, so a person decides.
             verdict, summary = "ESCALATE", (
@@ -188,15 +189,33 @@ class CriticAgent(Agent):
                        if visual is not None and visual.reviewed else [])
             if opening and not blocking and not mismatches and not weak:
                 # a looked-at opening that is unclear is re-cut by LOOKING
-                # again (shot check, hands counted), never by motion alone
+                # again (shot check, model visibility counted), never by
+                # motion alone
                 request = self._with_replacements(
                     None, attempt, opening, visual, previously_tried or [])
                 request = request.model_copy(update={
                     "issue": ("the opening shot is not clear enough (%.0f/10, "
-                              "hands %s): re-cut it from another moment"
+                              "model hidden %s): re-cut it from another moment"
                               % (opening[0]["score"],
-                                 "unknown" if opening[0].get("hands") is None
-                                 else "%.0f%%" % opening[0]["hands"]))})
+                                 "unknown" if opening[0].get("blocked") is None
+                                 else "%.0f%%" % opening[0]["blocked"]))})
+            elif fixes and not blocking:
+                # A vague continuity note alone led to an identical second cut.
+                # Preserve the hook and reveal; request a different middle shot.
+                if (not weak and not mismatches and
+                        {"continuity", "variety", "progression"} & fixes["edit_feedback"].keys()):
+                    middle = [s for s in visual.shots if 1 < s.index < len(plan.segments)]
+                    if middle:
+                        replace = min(middle, key=lambda s: (s.score, -(s.blocked or 0)))
+                        weak = [{"index": replace.index, "clip_id": replace.clip_id,
+                                 "start": replace.start, "end": replace.end,
+                                 "score": replace.score}]
+                request = RevisionRequest(
+                    from_attempt=attempt, target_agent="editing_director",
+                    issue="Improve the specific weak parts of the edit: " +
+                          ", ".join(fixes["edit_feedback"]),
+                    severity="high", constraints=fixes,
+                    previously_tried=list(previously_tried or []))
             elif blocking or (overall < pass_threshold and not mismatches and not weak):
                 request = self._revision_request(
                     attempt, creative, plan, clip_set, profile,
@@ -206,9 +225,15 @@ class CriticAgent(Agent):
             if mismatches:
                 bad = {s.index for s in mismatches}
                 omit = {s.beat_index for s in plan.segments if s.index in bad and s.beat_index}
+                # the hook line is the director's, not a beat's caption: a
+                # line the reviewer found untrue is not drawn again
+                drop_hook = (1 in bad and bool(plan.visual_hook)) or bool(plan.hook_text) and any(
+                    s.index in bad and s.caption == plan.hook_text
+                    for s in plan.segments)
                 for previous_try in previously_tried or []:
-                    omit.update((previous_try.get("constraints") or {}).get(
-                        "suppress_caption_beats", []))
+                    tried = previous_try.get("constraints") or {}
+                    omit.update(tried.get("suppress_caption_beats", []))
+                    drop_hook = drop_hook or bool(tried.get("drop_hook_text"))
                 if request is None:
                     request = RevisionRequest(
                         from_attempt=attempt, target_agent="editing_director",
@@ -216,8 +241,20 @@ class CriticAgent(Agent):
                         severity="high", previously_tried=list(previously_tried or []))
                 request = request.model_copy(update={"constraints": {
                     **request.constraints, "suppress_caption_beats": sorted(omit),
-                    "recheck_caption_shots": sorted(bad)}})
+                    "recheck_caption_shots": sorted(bad),
+                    **({"drop_hook_text": True} if drop_hook else {})}})
 
+        if request:
+            # A subsequent pacing or framing revision must not restore a
+            # rejected label, opening, or source window.
+            carry = {}
+            for old in previously_tried or []:
+                old_constraints = old.get("constraints") or {}
+                for key in ("drop_hook_text", "suppress_caption_beats", "replace_windows"):
+                    if old_constraints.get(key):
+                        carry[key] = old_constraints[key]
+            request = request.model_copy(update={
+                "constraints": {**carry, **request.constraints, **fixes}})
         decisions = [
             Decision(
                 what="Verdict", chose=verdict, why=summary,
@@ -249,8 +286,7 @@ class CriticAgent(Agent):
                 chose=", ".join(f"#{w['index']} {w['clip_id']} "
                                 f"{w['start']:.1f}-{w['end']:.1f}s"
                                 for w in weak),
-                why=("the Visual Reviewer scored them below %.0f/10 for "
-                     "showing the subject" % visual.weak_below),
+                why="Selected for replacement after the visual and sequence review",
                 decided_by="llm", confidence=0.7))
 
         ctx.emit("critic: %s  score %.1f/%.0f  %s"
@@ -435,17 +471,43 @@ class CriticAgent(Agent):
             routes_to="editing_director", measured=True)
 
     @staticmethod
+    def _story_fixes(visual, plan):
+        """A clear opener is not a reason to ignore poor pacing or continuity."""
+        if not visual or not visual.reviewed:
+            return {}
+        guidance = {
+            "progression": "Keep distinct assembly actions; show the change each makes.",
+            "pace": "Cut idle holds. Use 2-3 second steps; keep each action legible.",
+            "continuity": "Keep assembly in order. Do not jump back to an earlier state.",
+            "variety": "Replace duplicate views with a different part being attached.",
+            "payoff": "Finish on the clearest real outcome. Do not invent movement."
+        }
+        feedback = {key: message for key, message in guidance.items()
+                    if visual.ratings.get(key, 100) < 70}
+        if not feedback:
+            return {}
+        result = {"edit_feedback": feedback}
+        if "pace" in feedback:
+            result["step_cap_s"] = 3.0
+        if "continuity" in feedback or "variety" in feedback:
+            result["skip_padding"] = True
+        if "payoff" in feedback and len(plan.segments) > 2:
+            result["require_visible_result"] = True
+        return result
+
+    @staticmethod
     def _weak_opening(visual: VisualReview | None) -> list[dict]:
         """The first shot as a weak window when the review found it unclear:
-        below 6/10, or 30% or more of the frame hands. [] otherwise."""
+        below 6/10, or 40% or more of the model hidden. [] otherwise. Hands
+        at work on a model that can be seen are not a weak opening."""
         if visual is None or not visual.reviewed or not visual.shots:
             return []
         first = min(visual.shots, key=lambda s: s.index)
-        if first.score >= 6 and (first.hands is None or first.hands < 30):
+        if first.score >= 6 and (first.blocked is None or first.blocked < 40):
             return []
         return [{"index": first.index, "clip_id": first.clip_id,
                  "start": round(first.start, 2), "end": round(first.end, 2),
-                 "score": first.score, "hands": first.hands}]
+                 "score": first.score, "blocked": first.blocked}]
 
     @staticmethod
     def _weak_windows(visual: VisualReview | None) -> list[dict]:
@@ -482,10 +544,8 @@ class CriticAgent(Agent):
                 seen.add(key)
                 unique.append({"clip_id": key[0], "start": key[1],
                                "end": key[2]})
-        issue = ("the visual review scored %s below %.0f/10: the subject is "
-                 "not clearly visible" % (
-                     ", ".join(f"shot {w['index']}" for w in weak),
-                     visual.weak_below if visual else 4.0))
+        issue = "replace the reviewed source windows for " + ", ".join(
+            f"shot {w['index']} ({w['score']:.1f}/10)" for w in weak)
         if request is None:
             return RevisionRequest(
                 from_attempt=attempt, target_agent="editing_director",

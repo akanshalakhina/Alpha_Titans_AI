@@ -493,6 +493,9 @@ def build_snapshot(job_id: str, rows: list[dict], store=None, *,
         by_node.setdefault(r["node"], []).append(r)
     status = job_status(by_node, rows, now, producing)
 
+    creative_checks = [call for row in by_node.get("editing_director", [])
+                       for call in (row.get("tool_calls") or [])
+                       if call.get("tool") == "creative.review"]
     team_views: list[dict] = []
     lead_events: list[dict] = []
     now_line: dict | None = None
@@ -502,7 +505,18 @@ def build_snapshot(job_id: str, rows: list[dict], store=None, *,
                                 now, status, dirs) for w in t.workers]
         state = _team_state(workers, status)
         checker = _checker_view(t, workers, store, job_id)
+        if t.id == "creative_director" and creative_checks:
+            last_review = creative_checks[-1]
+            decision = last_review["decision"]
+            detail = (f"{decision}: {last_review.get('score') if last_review.get('score') is not None else 'unscored'}"
+                      f" - {last_review.get('reason', '')}")
+            checker["checks"].append(_check("creative_review",
+                "pass" if decision == "PASS" else "warn", detail))
+            if decision != "PASS" and checker["state"] == "pass":
+                checker["state"] = "warn"
         summary = _lead_summary(t, workers, state, checker)
+        if t.id == "creative_director" and creative_checks:
+            summary = detail
         team_views.append({
             "id": t.id, "label": t.label, "phase": t.phase,
             "number": t.number,
@@ -534,6 +548,7 @@ def build_snapshot(job_id: str, rows: list[dict], store=None, *,
         "job_id": job_id,
         "status": status,
         "chief": {**T.CHIEF, "state": status},
+        "creative_reviews": creative_checks,
         "now": now_line,
         "teams": team_views,
         "feed": feed,

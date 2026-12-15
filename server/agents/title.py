@@ -59,7 +59,7 @@ from .base import Agent, AgentContext
 from .trace import TraceSpan
 from .tools.llm_tools import prefer_for
 
-PROMPT_VERSION = "title-prompt-v1"
+PROMPT_VERSION = "title-prompt-v2-cut"
 MAX_TITLES = 3
 MAX_WORDS = 14
 MAX_LIST = 8
@@ -294,9 +294,15 @@ class TitleAgent(Agent):
         cs_ok = bool(strategy is not None and strategy.central_topic)
         in_cut = ({s.clip_id for s in plan.segments} if plan is not None
                   else None)
-        beats = ([b for b in story.beats
-                  if in_cut is None or b.clip_id in in_cut]
-                 if story is not None else [])
+        beats = self._visible_beats(story, plan)
+        dropped = len(story.beats) - len(beats) if story else 0
+        if dropped and plan and any(s.beat_index is not None for s in plan.segments):
+            # Neither the pre-edit synopsis nor the original pitch can put a
+            # removed demonstration back into the title's supporting evidence.
+            story = story.model_copy(update={"logline": "", "themes": []})
+            if strategy:
+                strategy = strategy.model_copy(update={"live": False, "central_topic": ""})
+            cs_ok = False
         # the story counts only if it lends words: a beat with no narrative,
         # or an assembled logline, says nothing a title could rest on
         st_ok = bool(any(b.narrative.strip() for b in beats)
@@ -327,8 +333,7 @@ class TitleAgent(Agent):
 
         b = dict(domain=domain, operator=operator, raw_op=raw_op,
                  cs_ok=cs_ok, st_ok=st_ok, r_ok=r_ok, vocab=vocab,
-                 rvocab=rvocab, dropped_beats=(len(story.beats) - len(beats)
-                                               if story is not None else 0))
+                 rvocab=rvocab, dropped_beats=dropped)
 
         # ---- the operator named it: nothing else is considered --------
         if operator is not None:
@@ -585,9 +590,25 @@ class TitleAgent(Agent):
 
     # ------------------------------------------------------------ prompt
 
+    @staticmethod
+    def _visible_beats(story, plan):
+        if not story:
+            return []
+        if plan is None:
+            return list(story.beats)
+        if any(s.beat_index is not None for s in plan.segments):
+            lookup = {(b.clip_id, b.index): b for b in story.beats}
+            return [lookup[(s.clip_id, s.beat_index)] for s in plan.segments
+                    if (s.clip_id, s.beat_index) in lookup]
+        # Legacy edits have no beat IDs.
+        kept = {s.clip_id for s in plan.segments}
+        return [beat for beat in story.beats if beat.clip_id in kept]
+
     def _build_prompt(self, domain: str, strategy, story, beats,
                       research, advice: str = "") -> str:
-        rows = ["WHAT THIS VIDEO IS"]
+        rows = ["WHAT THIS VIDEO IS",
+                "Use the retained actions below as evidence. Match the title to "
+                "the visible result. The brief is not proof of a demonstration."]
         if domain:
             rows.append(f"  footage   {domain} (the operator's own words)")
         if strategy is not None and strategy.central_topic:

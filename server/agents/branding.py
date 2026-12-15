@@ -4,7 +4,9 @@
 
 WHAT IT ADDS
 ------------
-    long video   2.0s intro card + the video + 3.0s end card
+    long video   the video, opening cold on its footage, with the channel
+                 name coming in as a band over the picture at 2s + 3.0s end
+                 card (`AT_COLD_OPEN=off`: the old 2.0s intro card first)
     Short        the video + 1.5s end card (no intro: research on the
                  channels studied says the payoff belongs in the first two
                  seconds, and an intro would spend them on a logo)
@@ -42,6 +44,13 @@ BG = "0x14181F"          # near-black blue
 ACCENT = "0xFFC400"      # brick yellow
 INTRO_S = 2.0
 OUTRO_LONG_S = 3.0
+# A long video opened on two seconds of logo card, and the opening is what
+# decides whether anyone stays (13 Dec: "no hooks, boring"). It now opens on
+# its own footage - the glimpse and its hook line - and the channel name
+# comes in as a band over the picture once the glimpse has played, with the
+# music running on underneath instead of stopping for a silent card.
+BAND_AT = 2.0            # seconds into the video the band appears
+BAND_S = 2.4             # how long it stays
 OUTRO_SHORT_S = 1.5
 FPS = 30
 # same speed setting as the renderer (veryfast: ~2x "fast", same CRF)
@@ -60,6 +69,45 @@ _FONTS = (
 def enabled() -> bool:
     return (os.environ.get("AT_BRANDING") or "on").strip().lower() not in (
         "off", "0", "false", "no", "none")
+
+
+def cold_open() -> bool:
+    """A long video opens on its footage, not on the intro card."""
+    return (os.environ.get("AT_COLD_OPEN") or "on").strip().lower() not in (
+        "off", "0", "false", "no", "none")
+
+
+def band_filter(w: int, h: int, start: float, dur: float, fontfile: str,
+                title: str = BRAND, sub: str = TAGLINE) -> str:
+    """The channel name as a band in the top-left corner of the picture,
+    from `start` for `dur` seconds: a dark panel, the yellow bar and two
+    lines that slide in and fade. Top-left keeps it clear of the captions
+    (bottom centre) and the watermark (top right). Filters for one chain,
+    comma-joined."""
+    a, b = round(start, 2), round(start + dur, 2)
+    on = f"enable='between(t\\,{a}\\,{b})'"
+    big = max(14, int(h * 0.06))
+    small = max(10, int(big * 0.5))
+    bx, by = int(w * 0.03), int(h * 0.06)
+    bw = int(w * 0.40)
+    bh = int(big * 1.25 + small * 1.6)
+    bar = max(4, int(h * 0.01))
+    tx = bx + bar + int(big * 0.4)
+    f = _esc_path(fontfile)
+
+    def fade(t0):
+        return (f"x={tx}-24*max(0\\,1-(t-{t0})/0.35)",
+                f"alpha='min(1\\,max(0\\,min((t-{t0})/0.35\\,({b}-t)/0.3)))'")
+    tx1, ta1 = fade(a + 0.05)
+    tx2, ta2 = fade(a + 0.25)
+    return ",".join([
+        f"drawbox=x={bx}:y={by}:w={bw}:h={bh}:color={BG}@0.72:t=fill:{on}",
+        f"drawbox=x={bx}:y={by}:w={bar}:h={bh}:color={ACCENT}:t=fill:{on}",
+        f"drawtext=fontfile={f}:text='{_esc(title)}':fontsize={big}:"
+        f"fontcolor=white:{tx1}:y={by + int(big * 0.2)}:{ta1}:{on}",
+        f"drawtext=fontfile={f}:text='{_esc(sub)}':fontsize={small}:"
+        f"fontcolor={ACCENT}:{tx2}:y={by + int(big * 1.3)}:{ta2}:{on}",
+    ])
 
 
 def font() -> str | None:
@@ -218,7 +266,15 @@ def brand_video(video, *, vertical: bool, dest=None) -> Path:
     work.mkdir(parents=True, exist_ok=True)
 
     pieces: list[Path] = []
-    if not vertical:
+    band = None
+    if not vertical and cold_open():
+        # the band needs a second on screen to be read; a clip too short
+        # for that simply opens without it
+        room = min(BAND_S, info["duration"] - BAND_AT - 0.3)
+        fontfile = font()
+        if room >= 1.0 and fontfile:
+            band = band_filter(w, h, BAND_AT, room, fontfile)
+    elif not vertical:
         pieces.append(make_card(work / "intro.mp4", w, h, INTRO_S, BRAND,
                                 TAGLINE, sr, fade_in=True))
     pieces.append(video)
@@ -248,6 +304,10 @@ def brand_video(video, *, vertical: bool, dest=None) -> Path:
                        f"colorchannelmixer=aa=0.55[wm]")
             pre.append(f"[{i}:v]scale={w}:{h},setsar=1,fps={FPS}[m{i}];"
                        f"[m{i}][wm]overlay=W-w-{lw // 3}:{lw // 3},"
+                       f"{band + ',' if band else ''}"
+                       f"format=yuv420p[v{i}]")
+        elif p is video and band:
+            pre.append(f"[{i}:v]scale={w}:{h},setsar=1,fps={FPS},{band},"
                        f"format=yuv420p[v{i}]")
         else:
             pre.append(f"[{i}:v]scale={w}:{h},setsar=1,fps={FPS},"

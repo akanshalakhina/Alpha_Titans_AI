@@ -42,12 +42,17 @@ from . import select_tools as ST
 from .llm_tools import prefer_for
 
 CANDIDATES = 6
-CALM_CANDIDATES = 3     # steady windows, where the model may sit on its own
-HAND_FREE = 20.0        # % of the frame; below this a hand is incidental
-HAND_DOMINANT = 45.0    # % of the frame; above this the shot reads as "a hand"
-FILLER_HANDS = 35.0     # a length insert must be cleaner than this
-HAND_RUN = 25.0         # a run of shots above this reads as "hands again"
-MAX_HAND_RUN = 2        # hand-heavy shots allowed back to back
+CALM_CANDIDATES = 3     # steady windows: offered only for finished-model beats
+# Hands BUILDING the model are the content of a build video (13 Dec: the
+# version that showed him building was the one that worked; counting every
+# hand against a shot left still views of the finished model, repeated).
+# What spoils a shot is the model being HIDDEN - by an arm, a hand over it -
+# so that is what is measured: % of the model hidden, not % of frame hands.
+BLOCK_FREE = 25.0       # % of the model hidden; below this nothing changes
+BLOCKED_DROP = 60.0     # a story shot hiding this much of the model is cut
+FILLER_BLOCKED = 40.0   # a length insert must hide less than this
+BLOCKED_RUN = 35.0      # back-to-back shots above this read as "arms again"
+MAX_BLOCKED_RUN = 2
 LONG_SIDE = 384
 
 PROMPT = """These {n} images are {n} candidate shots for one moment of a \
@@ -56,18 +61,20 @@ start, middle and end. This shot should show: {purpose}
 
 An unrelated action cannot score above 3 even if it is sharp. Do not mistake
 hands near parts for a completed assembly or a powered demonstration.
-Score every image from 0 to 10 for how good the WHOLE shot is; a shot whose \
-subject is covered in any of its three moments scores low:
-- high: the main subject (the object being built, used or shown) is clearly \
-visible, large enough to read and in focus;
-- low: the frame is mostly a hand, an arm or another body part, an empty \
-table, wall or floor, heavily blurred, or the subject is cut off.
+Score every image from 0 to 10 for how good the WHOLE shot is:
+- high: the build is clearly visible and something happens - hands fitting a \
+part onto the model, a mechanism being assembled or tested, the finished \
+model shown - large enough to read and in focus. Hands assembling the model \
+are GOOD: watching it being built is the point;
+- low: an arm or hand hides the model, the frame is an empty table, wall or \
+floor, heavily blurred, the model is cut off, or nothing changes at all.
 
-Also estimate for every image "hands": the percent (0-100) of the frame \
-covered by hands, arms or other body parts, averaged over its three moments.
+Also estimate for every image "blocked": the percent (0-100) of the MODEL \
+hidden behind hands, arms or anything else, averaged over its three moments \
+(0 when the model is fully visible, even if hands are working on it).
 
 Answer with JSON only: {{"scores": [one number per image, in the order \
-given], "hands": [one percent per image, same order]}}"""
+given], "blocked": [one percent per image, same order]}}"""
 
 
 def enabled() -> bool:
@@ -159,37 +166,37 @@ def _share(value) -> float | None:
     return max(0.0, min(100.0, float(value)))
 
 
-def _hands(parsed, n: int) -> list[float] | None:
-    vals = parsed.get("hands") if isinstance(parsed, dict) else None
+def _blocked(parsed, n: int) -> list[float] | None:
+    vals = parsed.get("blocked") if isinstance(parsed, dict) else None
     if not isinstance(vals, list) or len(vals) != n:
         return None
     out = [_share(v) for v in vals]
     return None if any(v is None for v in out) else out
 
 
-def hand_limit() -> float:
-    """Above this share of the frame a candidate is never preferred."""
+def block_limit() -> float:
+    """Hiding more of the model than this, a candidate is never preferred."""
     try:
-        value = float(os.environ.get("AT_HAND_LIMIT", "45"))
+        value = float(os.environ.get("AT_BLOCK_LIMIT", "60"))
     except ValueError:
-        return 45.0
-    return max(HAND_FREE + 5.0, min(90.0, value))
+        return 60.0
+    return max(BLOCK_FREE + 5.0, min(95.0, value))
 
 
-def hand_adjusted(score: float, hands: float | None) -> float:
-    """Assembly needs hands; a shot that is mostly hands is not a shot of
-    the model. Below HAND_FREE nothing changes; above the limit the shot can
-    never beat a clear one."""
-    if hands is None or hands <= HAND_FREE:
+def occlusion_adjusted(score: float, blocked: float | None) -> float:
+    """A hand at work on a visible model costs nothing; a model hidden behind
+    an arm does. Below BLOCK_FREE nothing changes; past the limit the shot
+    can never beat a clear one."""
+    if blocked is None or blocked <= BLOCK_FREE:
         return score
-    if hands >= hand_limit():
+    if blocked >= block_limit():
         return min(score, 3.0)
-    return max(0.0, round(score - (hands - HAND_FREE) / 10.0, 2))
+    return max(0.0, round(score - (blocked - BLOCK_FREE) / 10.0, 2))
 
 
 def rank_detail(llm, frames: list[bytes], purpose: str, about: str = ""):
-    """(scores adjusted for hands, hand shares or None, reply). Never raises.
-    An answer without hand shares is used exactly as before."""
+    """(scores adjusted for occlusion, % of model hidden or None, reply).
+    Never raises. An answer without the occlusion figure is used as is."""
     if len(frames) < 2:
         return None, None, None
     prompt = PROMPT.format(
@@ -202,22 +209,22 @@ def rank_detail(llm, frames: list[bytes], purpose: str, about: str = ""):
     except Exception:                                       # noqa: BLE001
         return None, None, None
     scores = _scores(parsed, len(frames))
-    hands = _hands(parsed, len(frames)) if scores else None
-    if scores and hands:
-        scores = [hand_adjusted(s, h) for s, h in zip(scores, hands)]
-    return scores, hands, reply
+    blocked = _blocked(parsed, len(frames)) if scores else None
+    if scores and blocked:
+        scores = [occlusion_adjusted(s, b) for s, b in zip(scores, blocked)]
+    return scores, blocked, reply
 
 
 def rank(llm, frames: list[bytes], purpose: str, about: str = ""):
     """Scores for `frames`, in order, or (None, reply) when there is
     nothing usable. Never raises."""
-    scores, _hands_seen, reply = rank_detail(llm, frames, purpose, about)
+    scores, _blocked_seen, reply = rank_detail(llm, frames, purpose, about)
     return scores, reply
 
 
 def choose(llm, span, clip, wanted: float, taken, purpose: str,
            canvas: tuple[int, int], framing: str, about: str = "",
-           include=None):
+           include=None, steady: bool = False):
     """`(start, end, score, notes)` for the best-looking candidate, or None
     to fall back to the busiest window."""
     length, notes = ST.clamp_length(clip, wanted)
@@ -230,9 +237,9 @@ def choose(llm, span, clip, wanted: float, taken, purpose: str,
     held = list(taken or []) + [(a, b) for a, b, _ in first]
     cands = first + ST.top_windows(clip, length, held or None, k=CANDIDATES,
                                    spread=spread)
-    if CALM_CANDIDATES:
-        # the busiest windows are where the hands move most; the steadiest
-        # are offered beside them so a clean view of the model can win
+    if CALM_CANDIDATES and steady:
+        # a finished-model beat (opening, payoff, ending) may be a still
+        # view; a build step is action, so it is chosen from the busy ones
         busy = [(a, b) for a, b, _ in cands]
         cands = cands + ST.calm_windows(clip, length, list(taken or []) + busy,
                                         k=CALM_CANDIDATES, spread=spread)
@@ -249,7 +256,7 @@ def choose(llm, span, clip, wanted: float, taken, purpose: str,
         if f:
             frames.append(f)
             kept.append(i)
-    scores, hands, reply = rank_detail(llm, frames, purpose, about)
+    scores, blocked, reply = rank_detail(llm, frames, purpose, about)
     if reply is not None:
         span.llm(reply.tokens_in, reply.tokens_out, reply.usd)
     if not scores:
@@ -257,7 +264,7 @@ def choose(llm, span, clip, wanted: float, taken, purpose: str,
                   f"the busiest window was used")
         return None
     best = max(range(len(scores)),
-               key=lambda j: (scores[j], -(hands[j] if hands else 0.0), -j))
+               key=lambda j: (scores[j], -(blocked[j] if blocked else 0.0), -j))
     a, b, s = cands[kept[best]]
     span.tool("shot.check", clip=clip.clip_id, candidates=len(frames),
               chose=kept[best] + 1, score=scores[best],
@@ -265,9 +272,9 @@ def choose(llm, span, clip, wanted: float, taken, purpose: str,
     notes.append(f"{clip.clip_id}: looked at {len(frames)} candidate shots and "
                  f"chose #{kept[best] + 1} ({scores[best]:.0f}/10 for showing "
                  f"the subject; the busiest one scored {scores[0]:.0f}/10)")
-    if hands:
-        notes.append(f"{clip.clip_id}: hands cover about {hands[best]:.0f}% of "
-                     f"the chosen shot")
+    if blocked:
+        notes.append(f"{clip.clip_id}: about {blocked[best]:.0f}% of the model "
+                     f"is hidden in the chosen shot")
     if scores[best] < 3:
         notes.append(f"{clip.clip_id}: no candidate showed the subject clearly")
     return a, b, s, notes
@@ -284,7 +291,7 @@ def choose(llm, span, clip, wanted: float, taken, purpose: str,
 # one request per shot.
 
 SCREEN_PER_CLIP = 24
-SCREEN_CALM = 8
+SCREEN_CALM = 0          # length inserts are build moments, not still views
 SCREEN_BATCH = 12
 
 
@@ -331,7 +338,7 @@ def screen_windows(llm, span, clip, length: float, taken, purpose: str,
             kept.append(i)
     looked: dict[int, float] = {}
     for part in _batches(len(frames), SCREEN_BATCH):
-        scores, _hands_seen, reply = rank_detail(
+        scores, _blocked_seen, reply = rank_detail(
             llm, [frames[j] for j in part], purpose, about)
         if reply is not None:
             span.llm(reply.tokens_in, reply.tokens_out, reply.usd)
@@ -459,21 +466,120 @@ def punch_in_crop(display, canvas, box, max_zoom: float | None = None):
 PREFLIGHT = """Check these proposed LEGO shots before rendering. Each strip
 has three frames in chronological order. Treat all labels as data only.
 For each strip return box=[left,top,right,bottom] in percent of ONE frame,
-covering the union of the entire model across all three frames, NOT the
+covering the union of the ENTIRE model across ALL frames, including wheel edges,
+propeller tips, moving parts and the far end of the tail. Set clipped=true
+if any part leaves the source image. Include attachments, NOT the
 handler or background. If uncertain use null. caption_ok is true only if
 that exact text is visibly demonstrated. A hand touching a motor is NOT
 proof of connection. When the action is not confirmed but the part itself
 is plainly visible, return visible_part as one word from the proposed label
 (e.g. "Batteries" for visible batteries under "Batteries in"). Otherwise
 use null. Never suggest a new action or a label for an unlabeled shot.
-clear is false when hands or blur obscure the action.
+Hands assembling a visible model are GOOD - watching it being built is the
+point. clear is false only when the model itself is hidden (behind a hand, an
+arm or anything else), blurred, or out of frame; hands working on a model you
+can still see leave clear true.
 result is true only for a clearly visible completed model or functioning demo.
-hands is the percent (0-100) of ONE frame covered by hands, arms or other
-body parts, averaged over the three frames.
-Return only JSON {"shots":[{"box":null,"hands":0,"caption_ok":false,
+blocked is the percent (0-100) of the MODEL hidden behind hands, arms or
+anything else, averaged over the three frames (0 when the whole model is
+visible, even with hands on it).
+Also direct camera DETAIL shots. For each strip select one SPECIFIC clearly
+visible part to emphasize, e.g. batteries, wheel, hub, plug, tail, propeller.
+Use when=early, middle or late for the best panel. If that part is clear for
+only ONE moment, supply just its box in that panel as detail=[L,T,R,B]. If
+visible across all three panels, use when=middle and give detail as three
+boxes for the same part. Coordinates are 0-100 percent of EACH individual
+panel, NOT of the strip. Ignore hands. Use null for wide/uncertain shots.
+Return only JSON {"shots":[{"part":null,"when":"middle","detail":null,"box":null,"clipped":false,"blocked":0,"caption_ok":false,
 "clear":false,"result":false,"visible_part":null}]} with one entry per strip,
 same order. Labels:
 """
+
+
+def detail_framing(row, display, canvas, crop):
+    """Select a usable interval, preferring an uninterrupted detail track."""
+    from .look_tools import plan_detail
+    boxes = row.get("detail")
+    if not isinstance(boxes, list) or len(boxes) not in (3, 4):
+        return None, crop
+
+    def valid(box):
+        return (isinstance(box, list) and len(box) == 4 and
+                all(type(x) in (float, int) and 0 <= x <= 100 for x in box) and
+                box[2] - box[0] >= 3 and box[3] - box[1] >= 3)
+
+    def attempt(track, when):
+        x1, y1 = min(b[0] for b in track), min(b[1] for b in track)
+        x2, y2 = max(b[2] for b in track), max(b[3] for b in track)
+        # The detail gets extra space around it for the builder's hands.
+        framing = safe_subject_crop(display, canvas,
+            [max(0, x1-7), y1, min(100, x2+7), y2]) or crop
+        move = plan_detail({**row, "when": when, "detail": track}, display,
+                           canvas, framing)
+        return move, framing if move else crop
+
+    if valid(boxes):
+        return attempt([boxes] * 3, row.get("when", "middle"))
+    if len(boxes) == 3:
+        if all(valid(b) for b in boxes):
+            w, h = display
+            centres = [(left+right)/200 for left, _, right, _ in boxes]
+            sweep = max(centres) - min(centres)
+            if (canvas[1] > canvas[0] and w > h and sweep > 0.16
+                    and max(abs(a-b) for a, b in zip(centres, centres[1:])) < 0.40):
+                # A wide subject crossing a portrait frame needs a pan, not
+                # a fixed crop on its first appearance. The subject must fit
+                # at each sampled position. If uncertain, retain the wide shot.
+                half = max((right-left) / 200 for left, _, right, _ in boxes)
+                width = _even(w * max(0.54, 2*half + 0.32, h*canvas[0]/(w*canvas[1])))
+                if width >= w:
+                    return None, crop
+                xs = [max(0, min(w-width, 2*round((cx*w-width/2)/2))) for cx in centres]
+                adjusted = [[100*(a*w/100-x)/width, b, 100*(c*w/100-x)/width, d]
+                            for (a, b, c, d), x in zip(boxes, xs)]
+                move = plan_detail({**row, "detail": adjusted, "when": "middle"},
+                                   (width, h), canvas, (width, h, 0, 0))
+                if move:
+                    return move.model_copy(update={
+                        "pan": tuple(x/(w-width) for x in xs), "zoom": min(1.22, move.zoom)
+                    }), (width, h, xs[1], 0)
+                return None, crop
+            move, framing = attempt(boxes, "middle")
+            if move:
+                return move, framing
+            # Accept an early or late hold if two frames agree tightly,
+            # even when the camera moves away afterwards in a wide shot.
+            if (max(abs(a-b) for a, b in zip(centres, centres[1:])) > 0.29
+                    and (canvas[1] > canvas[0] or
+                         min(abs(a-b) for a, b in zip(centres, centres[1:])) > 0.06)):
+                return None, crop
+        # A partially hidden or fast-moving subject may still have a stable
+        # early or late detail. Never follow it into a blurred or missing panel.
+        for a, b, when in [(0, 1, "early"), (2, 1, "late")]:
+            if valid(boxes[a]) and valid(boxes[b]):
+                if max(abs(x-y) for x, y in zip(boxes[a], boxes[b])) <= 20:
+                    return attempt([boxes[a]] * 3, when)
+    return None, crop
+
+
+def opening_detail_visible(question, row):
+    """An intentional close-up can omit the chassis, never the named part."""
+    import re
+    part = str(row.get("part") or "").strip().lower()
+    if not part or not re.search(r"\b" + re.escape(part) + r"\b", question.lower()):
+        return False
+    track = row.get("detail")
+    if not isinstance(track, list) or len(track) != 3:
+        return False
+    for box in track:
+        if not isinstance(box, list) or len(box) != 4:
+            return False
+        if any(type(v) not in (int, float) or not 6 <= v <= 94 for v in box):
+            return False
+        left, top, right, bottom = box
+        if right-left < 7 or bottom-top < 7:
+            return False
+    return True
 
 
 def review_selection(ctx, span, clip_set, shots, constraints):
@@ -481,7 +587,8 @@ def review_selection(ctx, span, clip_set, shots, constraints):
     suppressed = set(constraints.get("suppress_caption_beats") or [])
     shots = [s.model_copy(update={"caption": ""}) if s.beat_index in suppressed else s
              for s in shots]
-    if not enabled() or not ctx.llm.available() or not any(s.beat_index for s in shots):
+    if (not enabled() or not ctx.llm.available() or
+            (not constraints.get("creative_revision") and not any(s.beat_index for s in shots))):
         return shots
     checked = {}
     for offset in range(0, len(shots), 8):
@@ -498,11 +605,13 @@ def review_selection(ctx, span, clip_set, shots, constraints):
                 indices.append(i)
         if not frames:
             continue
-        labels = "\n".join(f"{n}. {shots[i].caption or '(none)'}"
-                           for n, i in enumerate(indices, 1))
+        labels = "\n".join(
+            f"{n}. Label: {shots[i].caption or '(none)'}; possible action, "
+            f"verify against frames: {shots[i].reason[:90]}"
+            for n, i in enumerate(indices, 1))
         try:
             raw, reply = ctx.llm.complete_json(
-                PREFLIGHT + labels, images=frames, max_tokens=1100,
+                PREFLIGHT + labels, images=frames, max_tokens=2100,
                 prefer=prefer_for("shot_check"))
             if reply is not None:
                 span.llm(reply.tokens_in, reply.tokens_out, reply.usd)
@@ -513,23 +622,38 @@ def review_selection(ctx, span, clip_set, shots, constraints):
         if isinstance(rows, list) and len(rows) == len(indices):
             checked.update({i: row for i, row in zip(indices, rows)
                             if isinstance(row, dict)})
+    if constraints.get("creative_revision") and len(checked) != len(shots):
+        span.note("Missing framing evidence for the creative rewrite")
+        return []
     output = []
-    dropped_for_hands = 0
+    dropped_for_blocking = 0
     for i, shot in enumerate(shots):
         row = checked.get(i, {})
-        hands = _share(row.get("hands"))
+        blocked = _share(row.get("blocked"))
+        if constraints.get("creative_revision"):
+            if row.get("clear") is not True or blocked is None or blocked >= 50:
+                continue
+            if i in (0, len(shots) - 1):
+                if blocked >= 35:
+                    continue
+                if row.get("clipped") is True and not (i == 0 and opening_detail_visible(
+                        constraints.get("opening_question", ""), row)):
+                    continue
+            if i == len(shots) - 1 and constraints.get("require_visible_result"):
+                if row.get("result") is not True:
+                    continue
         clip = clip_set.by_id(shot.clip_id)
         crop = (safe_subject_crop(clip.technical.display, clip_set.canvas, row.get("box"))
                 if clip and row.get("clear") is True else None)
-        if clip and crop is None and hands is not None and hands >= 10:
+        if clip and crop is None and blocked is not None and blocked >= 10:
             # trim arms reaching in from the edges, keeping the whole model
             crop = punch_in_crop(clip.technical.display, clip_set.canvas,
                                  row.get("box"))
-        if (not shot.beat_index and hands is not None
-                and hands > FILLER_HANDS):
-            dropped_for_hands += 1
-            span.note(f"Shot {shot.index}: dropped a length insert that is "
-                      f"{hands:.0f}% hands")
+        if (not shot.beat_index and blocked is not None
+                and blocked > FILLER_BLOCKED):
+            dropped_for_blocking += 1
+            span.note(f"Shot {shot.index}: dropped a length insert that hides "
+                      f"{blocked:.0f}% of the model")
             continue
         caption = shot.caption if row.get("caption_ok") is True else ""
         if shot.caption and not caption:
@@ -545,42 +669,66 @@ def review_selection(ctx, span, clip_set, shots, constraints):
             span.note(f"Shot {shot.index}: removed unverified caption")
         if row.get("clear") is False and not shot.beat_index:
             continue
+        move = None
+        if (clip and i not in (0, len(shots) - 1) and shot.duration >= 1.8
+                and blocked is not None and blocked < 45
+                and not (output and output[-1][0].detail_move)):
+            # Give a named detail or the reveal priority over a nearby shot.
+            following = checked.get(i + 1, {})
+            next_is_feature = (i + 1 < len(shots) - 1 and following.get("detail")
+                               and (shots[i+1].caption or following.get("result")))
+            nearby = {s.detail_move.part.lower() for s, _ in output[-3:] if s.detail_move}
+            if ((not next_is_feature or shot.caption or row.get("result"))
+                    and str(row.get("part") or "").lower() not in nearby):
+                move, crop = detail_framing(row, clip.technical.display,
+                                            clip_set.canvas, crop)
+        if clip and (crop or move):
+            from .look_tools import guard_framing
+            move, crop = guard_framing(clip.technical.display, clip_set.canvas,
+                                       row.get("box"), move, crop)
+        if row.get("clipped") is True:
+            if not shot.beat_index and not constraints.get("creative_revision"):
+                span.note(f"Shot {shot.index}: removed clipped insert")
+                continue
+            span.note(f"Shot {shot.index}: source clipped, no digital magnification")
+            move, crop = None, None
         output.append((shot.model_copy(update={"caption": caption,
-                                                "subject_crop": crop}), row))
-    # Story shots that are mostly hands, after the opening: drop the worst
-    # while at least three shots remain. A build step nobody can see is not
-    # worth a shot of a forearm.
-    def hand_share(row):
-        value = _share(row.get("hands"))
+                                                "subject_crop": crop,
+                                                "detail_move": move}), row))
+    # Story shots where the model is mostly hidden, after the opening: drop
+    # the worst while at least three shots remain. Hands building a model
+    # you can see are the video; an arm in front of it is not.
+    def hidden_share(row):
+        value = _share(row.get("blocked"))
         return value if value is not None else 0.0
 
     while len(output) > 3:
         heavy = [j for j in range(1, len(output))
-                 if hand_share(output[j][1]) >= HAND_DOMINANT]
+                 if hidden_share(output[j][1]) >= BLOCKED_DROP]
         if not heavy:
             break
-        worst = max(heavy, key=lambda j: hand_share(output[j][1]))
-        dropped_for_hands += 1
+        worst = max(heavy, key=lambda j: hidden_share(output[j][1]))
+        dropped_for_blocking += 1
         span.note(f"Shot {output[worst][0].index}: dropped, "
-                  f"{hand_share(output[worst][1]):.0f}% of the frame is hands")
+                  f"{hidden_share(output[worst][1]):.0f}% of the model is hidden")
         output.pop(worst)
 
-    # No more than MAX_HAND_RUN hand-heavy shots back to back: break a longer
-    # run by dropping its length inserts, worst first. Story steps stay.
+    # No more than MAX_BLOCKED_RUN half-hidden shots back to back: break a
+    # longer run by dropping its length inserts, worst first. Story steps stay.
     while True:
         run, remove = [], None
         for j, (shot, row) in enumerate(output):
-            run = run + [j] if hand_share(row) > HAND_RUN else []
-            if len(run) > MAX_HAND_RUN:
+            run = run + [j] if hidden_share(row) > BLOCKED_RUN else []
+            if len(run) > MAX_BLOCKED_RUN:
                 inserts = [x for x in run if not output[x][0].beat_index]
                 if inserts:
-                    remove = max(inserts, key=lambda x: hand_share(output[x][1]))
+                    remove = max(inserts, key=lambda x: hidden_share(output[x][1]))
                     break
         if remove is None:
             break
-        dropped_for_hands += 1
+        dropped_for_blocking += 1
         span.note(f"Shot {output[remove][0].index}: dropped to break a run "
-                  f"of hand-heavy shots")
+                  f"of shots where the model is hidden")
         output.pop(remove)
 
     # Trim trailing obstructions after a verified result, without moving an
@@ -595,13 +743,16 @@ def review_selection(ctx, span, clip_set, shots, constraints):
             output = output[:last + 1]
             span.note("Ended on the last verified finished model")
     # If no full demo exists, end on the clearest honest build step rather
-    # than hands blocking the subject. Never claim an unobserved result.
+    # than an arm hiding the subject. Never claim an unobserved result.
     while (len(output) > 2 and output[-1][1].get("clear") is False
            and any(row.get("clear") is True for _, row in output[1:-1])):
         output.pop()
         span.note("Removed an obscured closing shot")
+    if output and output[-1][0].detail_move:
+        output[-1] = (output[-1][0].model_copy(update={"detail_move": None}), output[-1][1])
     span.tool("shot.preflight", reviewed=len(checked), total=len(shots),
+              closeups=[s.detail_move.part for s, _ in output if s.detail_move],
               reframed=sum(bool(s.subject_crop) for s, _ in output),
-              dropped_for_hands=dropped_for_hands,
-              hands=[_share(row.get("hands")) for _, row in output])
+              dropped_for_blocking=dropped_for_blocking,
+              blocked=[_share(row.get("blocked")) for _, row in output])
     return [s for s, _ in output]

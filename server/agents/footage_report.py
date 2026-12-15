@@ -274,6 +274,10 @@ def build_report(job_id: str, build_dir, *, light_check: bool = True) -> dict:
             "subjects": v.get("subjects") or [],
             "actions": v.get("actions") or [],
             "moments": [(x["at"], x["what"]) for x in v.get("interesting_moments") or []],
+            "sequences": [x["sequence"] for x in v.get("interesting_moments") or []
+                          if x.get("sequence")],
+            "frames_measured": v.get("temporal_frames", 0),
+            "windows_reviewed": v.get("temporal_strips", 0),
             "hook_score": v.get("hook_score"),
             "used": sorted(used.get(name, [])),
             "light_changes": light,
@@ -316,6 +320,16 @@ def to_markdown(r: dict) -> str:
         if r.get("hook_clip") and r["hook_clip"] in c["clip"]:
             L.append("**Chosen as the opening hook.**")
         L.append("")
+        if c.get("frames_measured"):
+            L.append(f"Temporal pass: {c['frames_measured']} frames measured; "
+                     f"{c['windows_reviewed']} ordered sequences reviewed.")
+            for event in c.get("sequences", []):
+                stamps = [f"{phase} {ts(event[phase])}" for phase in
+                          ("pickup", "contact", "release", "result")
+                          if event.get(phase) is not None]
+                if event.get("motion"):
+                    stamps.append("motion " + " to ".join(ts(t) for t in event["motion"]))
+                L.append(f"- {event['part']} ({event['kind']}): " + " → ".join(stamps))
         if c["moments"]:
             L += ["**Key moments (Vision):**", ""]
             L += [f"- `{ts(a)}` {w}" for a, w in sorted(c["moments"])]

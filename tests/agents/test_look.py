@@ -174,3 +174,123 @@ def test_a_looked_at_story_shot_is_never_stretched_into_unchecked_footage():
     for s in segs:
         s["checked"] = True
     assert L.timelapse(segs, {"a.mov": 100.0}) == {}
+
+
+
+def test_the_glimpse_carries_the_hook_line(monkeypatch):
+    for k in ("AT_LOOK", "AT_TIMELAPSE", "AT_ZOOM"):
+        monkeypatch.setenv(k, "off")
+    m = {"src": "", "clips": [], "hook_text": "Watch this crane come alive",
+         "segments": [seg(1, 0, 6), seg(2, 10, 14), seg(3, 40, 46)]}
+    rep = L.finish(m, long_form=True)
+    assert m["segments"][0]["index"] == L.GLIMPSE_INDEX
+    assert m["segments"][0]["caption"] == "Watch this crane come alive"
+    assert not m["segments"][1].get("caption"), "said once, on the glimpse"
+    assert rep["hook_text"] == "Watch this crane come alive"
+
+
+def test_without_a_glimpse_the_first_shot_carries_the_hook_line(monkeypatch):
+    for k in ("AT_LOOK", "AT_TIMELAPSE", "AT_ZOOM"):
+        monkeypatch.setenv(k, "off")
+    m = {"src": "", "clips": [], "hook_text": "Watch this crane come alive",
+         "segments": [seg(1, 0, 6), seg(2, 10, 14)]}
+    L.finish(m, long_form=True)                 # too few shots for a glimpse
+    assert m["segments"][0]["caption"] == "Watch this crane come alive"
+    # a shot that already has its own caption keeps it
+    first = dict(seg(1, 0, 6), caption="Batteries in")
+    m = {"src": "", "clips": [], "hook_text": "Watch this crane come alive",
+         "segments": [first, seg(2, 10, 14)]}
+    L.finish(m, long_form=False)
+    assert m["segments"][0]["caption"] == "Batteries in"
+
+
+def test_directed_zoom_tracks_the_part_not_the_hands():
+    from agents.tools.shot_check import detail_framing
+    display = (1920, 1080)
+    row = {"part": "battery", "clear": True, "when": "early", "detail": [60, 20, 75, 42]}
+    move, crop = detail_framing(row, display, display, None)
+    assert move.part == "battery" and 1.1 < move.zoom <= 1.5
+    assert move.centres[1] == (0.675, 0.31) and move.peak == 0.25
+    assert crop is None
+    for changes in ({"part": "hand"}, {"detail": [5, 7, 101, 30]},
+                    {"clear": False}, {"detail": None}, {"detail": [0, 0, 98, 100]}):
+        assert detail_framing({**row, **changes}, display, display, None)[0] is None
+
+
+def test_camera_tracks_a_pan_across_the_short():
+    from agents.tools.shot_check import detail_framing
+    boxes = [[55, 10, 64, 55], [28, 8, 39, 55], [5, 10, 19, 50]]
+    row = {"part": "propeller", "clear": True, "detail": boxes}
+    move, crop = detail_framing(row, (1920, 1080), (1080, 1920), None)
+    assert move.pan[0] > move.pan[1] > move.pan[2]
+    for x, (left, _, right, _) in zip(move.pan, boxes):
+        start = (1920 - crop[0]) * x
+        assert start <= left * 19.2 and start + crop[0] >= right * 19.2
+
+
+@needs_ffmpeg
+def test_render_real_tracked_closeup(tmp_path):
+    from agents.tools.shot_check import detail_framing
+    row = {"part": "gear", "clear": True,
+           "detail": [[55, 10, 64, 55], [28, 8, 39, 55], [5, 10, 19, 50]]}
+    move, crop = detail_framing(row, (640, 360), (360, 640), None)
+    chain = L.pan_filter(move.pan, crop, 30) + "," + L.focus_filter(move, 30)
+    result = subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        "testsrc2=s=640x360:r=30:d=1", "-vf", chain, "-an", "-f", "null", "-"
+    ], capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_detail_move_changes_cache_identity_and_skips_centre_zoom(monkeypatch):
+    from agents.artifacts import Segment
+    from agents.tools.shot_check import detail_framing
+    for key in ("AT_LOOK", "AT_TIMELAPSE", "AT_GLIMPSE"):
+        monkeypatch.setenv(key, "off")
+    layout = (1920, 1080)
+    move, _ = detail_framing({"part": "hub", "clear": True, "detail": [10, 20, 40, 55]},
+                             layout, layout, None)
+    first = Segment(index=1, clip_id="a.mov", start=0, end=3, duration=3,
+                    orientation="horizontal")
+    second = first.model_copy(update={"detail_move": move})
+    assert first.cache_key() != second.cache_key()
+    manifest = {"segments": [seg(1, 0, 3), dict(seg(2, 3, 6), detail_move=move.model_dump())]}
+    report = L.finish(manifest, long_form=False)
+    assert report["closeups"][0]["part"] == "hub"
+    assert "zoom" not in manifest["segments"][1]
+    assert "perspective=" in manifest["segments"][1]["look"]
+
+
+def test_full_model_limits_the_detail_zoom():
+    from agents.artifacts import DetailMove
+    candidate = DetailMove(part="propeller", centres=((0.95, 0.3),) * 3, zoom=1.5)
+    frame = (1920, 1080)
+    guarded, crop = L.guard_framing(frame, frame, [9, 16, 83, 88], candidate, None)
+    assert crop is None and guarded is not None
+    assert guarded.zoom < candidate.zoom
+    left, top, right, bottom = guarded.guard
+    assert left <= 0.03 and right >= 0.89 and bottom >= 0.94
+    assert 1 / guarded.zoom >= max(right - left, bottom - top)
+    for bad in (None, [0, 5, 100, 90], [8, 80, 20, 0], [20, 10, 105, 90]):
+        assert L.guard_framing(frame, frame, bad, candidate, None) == (None, None)
+
+
+def test_vertical_framing_widens_when_a_tail_or_wheel_would_be_lost():
+    source = (1920, 1080)
+    canvas = (1080, 1920)
+    zoom, crop = L.guard_framing(source, canvas, [8, 5, 92, 85], None,
+                                 (760, 1080, 600, 0))
+    assert zoom is None
+    width, height, left, top = crop
+    assert left <= 0.015 * source[0] and left + width >= 0.985 * source[0]
+    assert top == 0 and height == 1080
+
+
+@needs_ffmpeg
+def test_guarded_camera_filter_renders_edge_detail():
+    from agents.artifacts import DetailMove
+    candidate = DetailMove(part="wheel", centres=((0.96, 0.72),) * 3, zoom=1.5)
+    move, _ = L.guard_framing((640, 360), (640, 360), [16, 10, 91, 89], candidate, None)
+    cmd = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=1",
+           "-vf", L.focus_filter(move, 30), "-f", "null", "-"]
+    subprocess.run(cmd, timeout=30, check=True, capture_output=True)

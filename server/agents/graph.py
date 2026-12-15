@@ -152,6 +152,7 @@ class GraphState(TypedDict, total=False):
     learning_id: str | None
     learning_failed: str | None
     edit_plan_id: str
+    creative_reviews: list[dict]
     render_id: str
     visual_review_id: str | None
     visual_review_failed: str | None
@@ -644,6 +645,15 @@ def node_voiceover(state: GraphState) -> dict:
 
     def body(span):
         rev = rt.store.next_revision(job_id, "Voiceover")
+        if rt.job.settings.voiceover == "none":
+            # Keep a typed empty artifact for dependent workers and old jobs.
+            # No model request, no narration hints or text to duck under.
+            span.tool("voiceover.disabled", reason="operator setting")
+            empty = Voiceover(domain=rt.job.settings.domain, insufficient_signal=False,
+                              voice_rationale="No narration requested", confidence=1.0)
+            return agent.wrap(rt.context(), empty, revision=rev,
+                              inputs_hash=agent.hash_inputs("disabled-v1", inputs),
+                              span=span, confidence=1.0)
         return agent.execute(
             rt.context(), span,
             story=story_art.payload if story_art else None,
@@ -874,8 +884,11 @@ def node_editing_director(state: GraphState) -> dict:
 
     raw_req = state.get("revision_request")
     request = RevisionRequest(**raw_req) if raw_req else None
+    from . import creative_hook as creative
+    reviews = []
+    attempt = state.get("attempt", 1)
 
-    def body(span):
+    def draft(span, request):
         rev = rt.store.next_revision(job_id, "EditPlan")
         if request is not None:
             span.note(f"revision {state.get('revision_count', 0)}: "
@@ -895,16 +908,149 @@ def node_editing_director(state: GraphState) -> dict:
             transition=trans_art.payload if trans_art else None,
             caption=cap_art.payload if cap_art else None)
 
+    def body(span):
+        # The Creative Director checks a storyboard, not an encoded video.
+        # One rewrite plus at most one targeted assembly repair. Neither
+        # consumes a render attempt or resets the critic's separate budget.
+        reviews.clear()
+        correction = request
+        seen_drafts = set()
+        for round_no in (1, 2, 3):
+            checked_report = None
+            if round_no >= 2:
+                from .artifacts import Decision, Cost
+                started = time.time()
+                cost_before = (span.tokens_in, span.tokens_out, span.usd) if hasattr(span, "tokens_in") else None
+                _check_cancelled(job_id)
+                short_storyboard = (isinstance(clip_art.payload, ClipAnalysisSet)
+                                    and len(art.payload.segments) <= 12)
+                try:
+                    if round_no == 3:
+                        repair = (creative.trim_rejected if creative.trim_targets(art.payload, reviews[-1])
+                                  else creative.repair_assembly)
+                        rebuilt = repair(rt.context(), span, art.payload, clip_art.payload,
+                                         correction, reviews[-1])
+                        if rebuilt is None:
+                            _check_cancelled(job_id)
+                            rebuilt = creative.adaptive_story(
+                                rt.context(), span, art.payload, clip_art.payload, correction,
+                                vision=vision_art.payload if vision_art else None)
+                    else:
+                        rebuilt = None
+                        if short_storyboard and vision_art is not None:
+                            rebuilt, checked_report = creative.compete(
+                                rt.context(), span, art.payload, clip_art.payload, correction,
+                                vision_art.payload, story_art.payload if story_art else None,
+                                cancel=lambda: _check_cancelled(job_id))
+                        if rebuilt is None:
+                            _check_cancelled(job_id)
+                            rebuilt = creative.picture_rewrite(
+                                rt.context(), span, art.payload, clip_art.payload, correction,
+                                vision=vision_art.payload if vision_art else None)
+                        if (rebuilt is None and short_storyboard and vision_art is not None
+                                and getattr(vision_art.payload, "analysed_clips", None)):
+                            _check_cancelled(job_id)
+                            span.tool("creative.alternative", reason="no verified recut")
+                            rebuilt = creative.adaptive_story(
+                                rt.context(), span, art.payload, clip_art.payload, correction,
+                                vision=vision_art.payload)
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    span.note(f"Picture rewrite unavailable: {type(exc).__name__}")
+                    rebuilt = None
+                if round_no == 3 and rebuilt is None:
+                    # Retain the actual scored report, not an unscored third review.
+                    reviews[-1]["decision"] = "HOLD"
+                    reviews[-1]["repair"] = "No verified replacement or alternative story"
+                    span.tool("creative.repair_hold", **reviews[-1])
+                    rt.log.append("creative repair: HOLD - " + reviews[-1]["repair"])
+                    return art
+                if rebuilt is not None:
+                    rev = rt.store.next_revision(job_id, "EditPlan")
+                    cost = Cost(tokens_in=span.tokens_in - cost_before[0],
+                                tokens_out=span.tokens_out - cost_before[1],
+                                usd=span.usd - cost_before[2], wall_s=time.time()-started)
+                    art = agent.wrap(
+                        rt.context(), rebuilt, revision=rev, span=span,
+                        inputs_hash=agent.hash_inputs("picture-rewrite-v1", art.artifact_id,
+                                                      creative.draft_key(rebuilt)),
+                        decisions=[Decision(what="Creative Director recut",
+                                            chose=rebuilt.strategy[:180],
+                                            why=correction.issue[:240], decided_by="llm",
+                                            confidence=0.7)], cost=cost)
+                elif short_storyboard:
+                    # Do not undo a failed evidence check by asking the text
+                    # planner to invent a replacement scene.
+                    report = creative.hold("No safe sequence with a visible opening, "
+                                           "assembly action and answer; review source footage")
+                    report.update(round=round_no, attempt=attempt, plan_id=art.artifact_id)
+                    reviews.append(report)
+                    span.tool("creative.review", **report)
+                    rt.log.append("creative review 2: HOLD - " + report["reason"])
+                    return art
+                else:
+                    art = draft(span, correction)
+            else:
+                art = draft(span, correction)
+            if not creative.review_enabled():
+                return art
+            _check_cancelled(job_id)
+            key = creative.draft_key(art.payload)
+            if key in seen_drafts:
+                report = creative.hold("Rewrite did not change the visible edit")
+            elif checked_report is not None:
+                report = dict(checked_report)
+            else:
+                report = None
+                if isinstance(clip_art.payload, ClipAnalysisSet):
+                    report = creative.evidence_gate(
+                        rt.context(), span, clip_art.payload, art.payload,
+                        correction.constraints if correction else {})
+                if report is None:
+                    report = creative.review_draft(
+                        rt.context(), span, clip_art.payload, art.payload,
+                        story_art.payload if story_art else None)
+            if report["decision"] == "REWRITE" and round_no >= 2:
+                if (round_no == 3 or not isinstance(clip_art.payload, ClipAnalysisSet)
+                        or not (creative.repair_target(art.payload, report)
+                                or creative.trim_targets(art.payload, report)
+                                or creative.pivot_required(art.payload, report))):
+                    report["decision"] = "HOLD"
+            report.update(round=round_no, attempt=attempt, plan_id=art.artifact_id)
+            reviews.append(report)
+            span.tool("creative.review", **report)
+            rt.log.append(f"creative review {round_no}: {report['decision']} "
+                          f"{report['score'] if report['score'] is not None else 'unscored'} "
+                          f"- {report['reason']}")
+            if report["decision"] != "REWRITE":
+                return art
+            seen_drafts.add(key)
+            correction = creative.rewrite_request(art.payload, report, correction, attempt)
+        raise AssertionError("creative review exceeded its revision limit")
+
     inputs = [clip_art.artifact_id]
     inputs += [a.artifact_id
                for a in (vision_art, strategy_art, story_art, vo_art,
                          music_art, anim_art, trans_art, cap_art)
                if a]
+    if request is not None and state.get("critic_id"):
+        inputs.append(state["critic_id"])
     art = _run_node("editing_director", EditingDirectorAgent.id, job_id,
                     state.get("attempt", 1), inputs, body)
-    return {"edit_plan_id": art.artifact_id,
-            # consumed: it must not be re-applied on a later pass
-            "revision_request": None}
+    out = {"edit_plan_id": art.artifact_id, "revision_request": None,
+           "creative_reviews": list(state.get("creative_reviews") or []) + reviews}
+    if reviews and reviews[-1]["decision"] == "HOLD":
+        out.update(status="escalated", verdict="ESCALATE",
+                   error="Creative hold before rendering: " + reviews[-1]["reason"])
+        # An earlier reviewed render, if any, still owns its own plan.
+        if state.get("history"):
+            out["edit_plan_id"] = state["history"][-1]["edit_plan_id"]
+        else:
+            best = creative.best_review_draft(reviews)
+            if best:
+                out["edit_plan_id"] = best["plan_id"]
+                reviews[-1]["review_only_plan"] = best["plan_id"]
+                reviews[-1]["review_only_score"] = best["score"]
+    return out
 
 
 async def node_render(state: GraphState) -> dict:
@@ -943,8 +1089,9 @@ async def node_render(state: GraphState) -> dict:
         rev = rt.store.next_revision(job_id, "RenderResult")
         span.tool("scheduler.submit", job_id=job_id, label="render",
                   timeout_s=policy.timeout_s)
+        from contextvars import copy_context
         work = rt.scheduler.submit(
-            job_id, agent.execute, rt.context(), span,
+            job_id, copy_context().run, agent.execute, rt.context(), span,
             plan=plan_art.payload, attempt=attempt, revision=rev,
             edit_plan_id=plan_art.artifact_id,
             music=music_art.payload if music_art else None,
@@ -1051,8 +1198,12 @@ def node_critic(state: GraphState) -> dict:
         holder["request"] = request
         return art
 
-    art = _run_node("critic", CriticAgent.id, job_id, attempt,
-                    [render_art.artifact_id, plan_art.artifact_id], body)
+    inputs = [render_art.artifact_id, plan_art.artifact_id, clip_art.artifact_id]
+    if want and visual is not None and visual.reviewed:
+        inputs.append(want)
+    if prior:
+        inputs.append(prior[-1].artifact_id)
+    art = _run_node("critic", CriticAgent.id, job_id, attempt, inputs, body)
 
     result: CriticResult = art.payload
     request: RevisionRequest | None = holder.get("request")
@@ -1441,6 +1592,13 @@ def node_learning(state: GraphState) -> dict:
 
 # ------------------------------------------------------------- routing
 
+def route_after_edit(state: GraphState) -> Literal["render", "hold", "previous"]:
+    reviews = state.get("creative_reviews") or []
+    if reviews and reviews[-1]["decision"] == "HOLD":
+        return "previous" if state.get("history") else "hold"
+    return "render"
+
+
 def route_after_critic(state: GraphState) -> Literal["revise", "escalate", "finish"]:
     verdict = state.get("verdict", "PASS")
     if verdict == "REVISE" and state.get("revision_request"):
@@ -1500,7 +1658,8 @@ def _wire(g: "StateGraph") -> "StateGraph":
     g.add_edge("animation", "transition")
     g.add_edge("transition", "caption")
     g.add_edge("caption", "editing_director")
-    g.add_edge("editing_director", "render")
+    g.add_conditional_edges("editing_director", route_after_edit, {
+        "render": "render", "hold": END, "previous": "escalate"})
     # the Quality team: a vision model looks at the cut, then the critic
     # judges with what it saw - both inside the cycle, after every render
     g.add_edge("render", "visual_review")

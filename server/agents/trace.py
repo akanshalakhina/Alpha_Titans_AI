@@ -64,6 +64,26 @@ def shared_tracer(root: Path | None = None,
     return TraceRecorder(shared_db_path(root, outputs))
 
 
+from contextvars import ContextVar
+
+
+_active_span = ContextVar("active_agent_span", default=None)
+
+
+def record_model_route(reply, *, fallback=False):
+    """Record actual routing without copying prompts, errors or credentials."""
+    span = _active_span.get()
+    if span is None:
+        return
+    meta = getattr(reply, "meta", None) or {}
+    route = ("unavailable" if not reply.ok else "fallback" if fallback
+             or meta.get("fallback_from") or meta.get("after_quota_spent")
+             else "preferred" if meta.get("preferred") else "primary")
+    span.tool("model.response", provider=str(meta.get("provider") or "unknown")[:64],
+              model=str(meta.get("model") or "unknown")[:96], route=route,
+              repaired=bool(meta.get("json_repair")))
+
+
 class TraceRecorder:
     """Append-only trace store. One row per node execution attempt."""
 
@@ -123,6 +143,7 @@ class TraceRecorder:
             seq=self._next_seq(job_id),
         )
         span._open()
+        context = _active_span.set(span)
         try:
             yield span
         except Exception as exc:
@@ -131,6 +152,8 @@ class TraceRecorder:
         else:
             if span.status == "running":
                 span.ok()
+        finally:
+            _active_span.reset(context)
 
     # ------------------------------------------------------------- reads
 

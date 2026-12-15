@@ -591,6 +591,7 @@ class LLMClient:
                                        None if fb_failed else fb)
         if fb_failed is not None:
             _carry_cost(reply, fb_failed)
+            reply.meta = {**(reply.meta or {}), "preferred_failed": True}
         return reply
 
     def _complete_default(self, prompt, max_tokens, images, retries, effort,
@@ -791,6 +792,8 @@ class LLMClient:
                        "model": model(), "base_url": base_url()}
         reply = self._complete_live(prompt, 2200, None, 1, None, True,
                                     profile=profile)
+        from ..trace import record_model_route
+        record_model_route(reply)
         return (_repair.parse(reply.text)[0] if reply.ok else None), reply
 
     def complete_json(self, prompt: str, max_tokens: int = 1600,
@@ -896,6 +899,8 @@ class LLMClient:
         if parsed is None and reply.truncated and not reply.error:
             reply.error = (f"the reply was cut off at the {max_tokens}-token "
                            f"output limit before the JSON was finished")
+        from ..trace import record_model_route
+        record_model_route(reply, fallback=bool((reply.meta or {}).get("preferred_failed")))
         if not reply.ok:
             return None, reply
         return parsed, reply

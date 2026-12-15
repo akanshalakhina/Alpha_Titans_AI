@@ -28,4 +28,4 @@ langgraph>=1.0               # the orchestrator: conditional edges and the
                              #   critic -> editing_director cycle
 langgraph-checkpoint-sqlite>=2.0   # durable checkpoints, so a killed build
                              #   resumes instead of being lost
-
+Pillow>=9.1  # animated two-panel visual hooks

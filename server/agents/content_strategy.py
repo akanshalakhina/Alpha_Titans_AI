@@ -57,7 +57,7 @@ from .tools.untrusted import fenced
 from .trace import TraceSpan
 from .tools.llm_tools import prefer_for
 
-PROMPT_VERSION = "strategy-prompt-v1"
+PROMPT_VERSION = "strategy-prompt-v3-action-sequence"
 MAX_POINTS = 8
 MAX_LIST = 8
 MAX_PRIORITIES = 12
@@ -78,7 +78,18 @@ SUBJECT
 {learned}{vision}
 {research}
 YOUR TASK
-Decide what this video is actually about and who it is for.
+Prefer observed sequences where the builder picks up a part, places it and
+lets go. Never upgrade an unverified contact or a hand-driven demo into a
+claim about attachment or motor power. Do not guess the name of the part.
+Choose the most interesting VISIBLE change in this build. Contrast a part
+with its function, an unexpected attachment, or a before/after. Make one
+promise to the viewer: describe the opening image in hook.description,
+name the question in engagement_strategy and the shot that answers it in
+narrative_direction. Identify the actual part the builder handles, what
+changes and what the viewer can check at the end. Treat a hand moving the
+model differently from proof that it works unaided. Keep generic trends
+and outside examples out of the story if they do not match the footage.
+Do not promise performance, movement or an exact kit name from guesses.
 
 RULES - these are checked after you reply, not taken on trust
 - Use ONLY these clip ids: {names}
@@ -197,6 +208,7 @@ class ContentStrategyAgent(Agent):
 
         inputs_hash = self.hash_inputs(
             domain, ctx.job.settings.brief(), sorted(names), PROMPT_VERSION,
+            clip_set.orientation, clip_set.target_seconds,
             learned,
             ldesc.get("model"),
             ldesc.get("provider"),
@@ -274,7 +286,10 @@ class ContentStrategyAgent(Agent):
                      "not stated by the operator - infer it from the material "
                      "below, and say so in `limitations`"),
             brief=self._brief_section(brief),
-            learned=learned + PB.section("content_strategy",
+            learned=learned + ("Short: one visual question and one quick reveal.\n"
+                               if vertical else
+                               "Landscape: show the cause and effect of distinct assembly stages.\n")
+                    + PB.section("content_strategy",
                                          vertical=vertical),
             vision=self._vision_section(vision, clip_set),
             research=self._research_section(research),
@@ -326,7 +341,7 @@ class ContentStrategyAgent(Agent):
             if c.interesting_moments:
                 bits.append("     moments:  " + "; ".join(
                     f"[{i}] {m.what}"
-                    for i, m in enumerate(c.interesting_moments[:3])))
+                    for i, m in enumerate(c.interesting_moments[:12])))
             lines.append("\n".join(bits))
         out = "WHAT THE FOOTAGE SHOWS\n" + "\n".join(lines)
         if vision.story:
@@ -675,7 +690,8 @@ class ContentStrategyAgent(Agent):
         if vision is None:
             return None
         return sorted((c.clip_id, c.summary, tuple(c.subjects),
-                       tuple(c.actions), round(c.hook_score, 1))
+                       tuple(c.actions), round(c.hook_score, 1),
+                       tuple((m.at, m.what) for m in c.interesting_moments[:12]))
                       for c in vision.analysed_clips)
 
     @staticmethod

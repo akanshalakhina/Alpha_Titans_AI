@@ -142,11 +142,15 @@ def test_branding_can_be_switched_off(monkeypatch):
 
 @needs_ffmpeg
 @pytest.mark.skipif(branding.font() is None, reason="no font for drawtext")
-@pytest.mark.parametrize("vertical,size,extra", [
-    (False, "320x180", branding.INTRO_S + branding.OUTRO_LONG_S),
-    (True, "180x320", branding.OUTRO_SHORT_S)])
+@pytest.mark.parametrize("vertical,size,extra,cold", [
+    (False, "320x180", branding.OUTRO_LONG_S, "on"),
+    (False, "320x180", branding.INTRO_S + branding.OUTRO_LONG_S, "off"),
+    (True, "180x320", branding.OUTRO_SHORT_S, "on")])
 def test_branded_copy_adds_the_cards_and_keeps_the_original(
-        tmp_path, vertical, size, extra):
+        tmp_path, monkeypatch, vertical, size, extra, cold):
+    """A long video opens cold on its own footage (the channel name comes
+    in over the picture); AT_COLD_OPEN=off puts the intro card back."""
+    monkeypatch.setenv("AT_COLD_OPEN", cold)
     src = _clip(tmp_path / "v.mp4", 3, size=size)
     before = src.read_bytes()
     out = branding.brand_video(src, vertical=vertical)
@@ -164,6 +168,15 @@ def test_branding_copes_with_a_silent_video(tmp_path):
     src = _clip(tmp_path / "s.mp4", 2, audio=False)
     out = branding.brand_video(src, vertical=True)
     assert branding.probe(out)["has_audio"]
+
+
+def test_the_channel_band_sits_clear_of_captions_and_only_after_the_glimpse():
+    graph = branding.band_filter(1920, 1080, branding.BAND_AT, 2.4,
+                                 "C:/Windows/Fonts/arialbd.ttf")
+    assert graph.count("drawtext=") == 2 and graph.count("drawbox=") == 2
+    assert "between(t\\,2.0\\,4.4)" in graph
+    # top-left: well above the captions at the bottom of the frame
+    assert "y=64:" in graph and "x=57:" in graph
 
 
 # ------------------------------------------------------------- package
@@ -296,3 +309,43 @@ def test_an_escalated_item_reports_the_attempt_it_shipped(monkeypatch,
     monkeypatch.setattr(C, "_project_output", lambda *a: {})
     got = P._delivered("j", tmp_path)
     assert got["score"] == 56.0 and got["video"] == str(video)
+
+
+@pytest.mark.parametrize("creative,verdict,score,ready", [
+    (None, "PASS", 90, False),
+    ({"decision": "HOLD", "score": 92}, "PASS", 95, False),
+    ({"decision": "PASS", "score": 74}, "PASS", 92, False),
+    ({"decision": "PASS", "score": 80}, "REVISE", 90, False),
+    ({"decision": "PASS", "score": 85}, "PASS", 74.4, False),
+    ({"decision": "PASS", "score": 75}, "PASS", 80, True),
+])
+def test_release_requires_both_reviews(creative, verdict, score, ready):
+    item = P.Item(kind="long", job_id="review", score=score, verdict=verdict)
+    item.creative_reviews = [creative] if creative else []
+    assert (P._release_issue(item) is None) is ready
+
+
+def test_rejected_preview_has_no_publishing_assets(monkeypatch, tmp_path):
+    item = P.Item(kind="long", job_id="review")
+    item.creative_reviews = [{"decision": "PASS", "score": 88}]
+    monkeypatch.setattr(P, "_delivered", lambda *args: {
+        "video": "review.mp4", "thumbnail": None, "verdict": "REVISE", "score": 74.4})
+    P._package_item(item, tmp_path, False, "LEGO", lambda line: None)
+    assert item.status == "skipped" and item.video
+    assert not item.branded and not item.sheet and not item.growth
+
+
+def test_release_records_must_match_same_attempt_and_plan():
+    ids = {"edit_plan_id": "plan2", "render_id": "video2", "critic_id": "score2"}
+    review = {"plan_id": "plan2", "attempt": 2, "decision": "PASS", "score": 89}
+    final = {**ids, "status": "done", "creative_reviews": [review],
+             "history": [{**ids, "attempt": 2, "verdict": "PASS"}]}
+    got = {"render_id": "video2", "critic_id": "score2", "render_attempt": 2,
+           "critic_attempt": 2, "visual_checked": True}
+    assert P._matching_reviews(final, got)
+    for invalid in ({"render_id": "video1"}, {"critic_id": "score1"},
+                    {"render_attempt": 1}, {"critic_attempt": 1}, {"visual_checked": False}):
+        assert not P._matching_reviews(final, {**got, **invalid})
+    for invalid in ({"edit_plan_id": "plan1"}, {"status": "escalated"},
+                    {"history": []}, {"creative_reviews": []}):
+        assert not P._matching_reviews({**final, **invalid}, got)

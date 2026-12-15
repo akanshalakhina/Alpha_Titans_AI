@@ -75,6 +75,7 @@ class Item:
     pieces: list[dict] = field(default_factory=list)
     minutes: float | None = None
     error: str | None = None
+    creative_reviews: list[dict] = field(default_factory=list)
 
 
 # The brief asks for a 3-5 minute YouTube video. A long video is about 40%
@@ -332,20 +333,81 @@ def _delivered(job_id: str, build: Path) -> dict:
     if (video is None or not video.exists()) and rp is not None:
         video = Path(rp.video_path)
     tf = build / meta["thumbnail"] if meta.get("thumbnail") else None
-    return {"video": str(video) if video and video.exists() else None,
+    cp = critic.payload if critic else None
+    visual_checked = (bool(cp) and not getattr(cp, "not_looked_at", None)
+                      and any(c.dimension == "shots_show_subject" and c.measured
+                              for c in getattr(cp, "creative", [])))
+    return {"render_id": render.artifact_id if render else None,
+            "critic_id": critic.artifact_id if critic else None,
+            "render_attempt": getattr(rp, "attempt", None),
+            "critic_attempt": getattr(cp, "attempt", None),
+            "visual_checked": visual_checked,
+            "video": str(video) if video and video.exists() else None,
             "thumbnail": str(tf) if tf and tf.exists() else None,
             "verdict": critic.payload.verdict if critic else None,
             "score": critic.payload.overall_score if critic else None}
 
 
+def _matching_reviews(final, delivered):
+    """Both approvals must concern the actual render, never a previous attempt."""
+    reviews = final.get("creative_reviews") or []
+    if not reviews or not isinstance(reviews[-1], dict):
+        return False
+    current = reviews[-1]
+    if current.get("decision") != "PASS" or final.get("status") != "done":
+        return False
+    for key in ("edit_plan_id", "render_id", "critic_id"):
+        if not final.get(key):
+            return False
+    if (final["edit_plan_id"] != current.get("plan_id")
+            or final["render_id"] != delivered.get("render_id")
+            or final["critic_id"] != delivered.get("critic_id")):
+        return False
+    attempt = current.get("attempt")
+    if type(attempt) is not int or attempt < 1:
+        return False
+    if delivered.get("render_attempt") != attempt or delivered.get("critic_attempt") != attempt:
+        return False
+    if delivered.get("visual_checked") is not True:
+        return False
+    return any(isinstance(row, dict) and row.get("attempt") == attempt
+               and row.get("verdict") == "PASS"
+               and all(row.get(key) == final[key] for key in
+                       ("edit_plan_id", "render_id", "critic_id"))
+               for row in final.get("history") or [])
+
+
+def _release_issue(item):
+    """A finished render is not proof of creative approval."""
+    from .creative_hook import REVIEW_MINIMUM
+    from .critic import DEFAULT_PASS_THRESHOLD
+    last = item.creative_reviews[-1] if item.creative_reviews else None
+    if (not isinstance(last, dict) or last.get("decision") != "PASS"
+            or type(last.get("score")) not in (int, float)
+            or not REVIEW_MINIMUM <= last["score"] <= 100):
+        return "Creative approval missing or below threshold"
+    if (item.verdict != "PASS" or type(item.score) not in (int, float)
+            or not DEFAULT_PASS_THRESHOLD <= item.score <= 100):
+        return "Final critic approval missing or below threshold"
+    return None
+
+
 def _package_item(item: Item, build: Path, vertical: bool, domain: str,
-                  log) -> None:
+                  log, final=None) -> None:
     """Fill in the delivered files, the branded copy and the growth pack."""
     got = _delivered(item.job_id, build)
     item.video, item.thumbnail = got["video"], got["thumbnail"]
     item.verdict, item.score = got["verdict"], got["score"]
     if not item.video:
         raise RuntimeError("the pipeline delivered no video")
+    issue = _release_issue(item)
+    if not issue and not _matching_reviews(final or {}, got):
+        issue = "Missing or mismatched creative, render and visual review records"
+    if issue:
+        item.status = "skipped"
+        item.error = issue
+        log(f"[{item.job_id}] Review only: {issue}")
+        return
     try:                                   # the upload sheet, if available
         from cloud.run_one import _youtube_sheet
         _youtube_sheet(item.job_id, build, item.thumbnail)
@@ -407,8 +469,19 @@ def _run_item(item: Item, settings, llm, log, root, max_revisions) -> None:
     log(f"[{item.job_id}] {item.kind}: running the agents")
     final = run_job(job, llm=llm, on_line=lambda ln: log("   " + ln))
     _src, build = job_paths(item.job_id, root)
+    item.creative_reviews = list(final.get("creative_reviews") or [])
+    if item.creative_reviews and not final.get("history"):
+        if final["creative_reviews"][-1]["decision"] == "HOLD":
+            item.status, item.verdict = "skipped", "HOLD"
+            item.error = final.get("error") or "Creative review required"
+            item.minutes = round((time.monotonic() - began) / 60, 1)
+            log(f"[{item.job_id}] {item.error}")
+            return
     _package_item(item, build, settings.orientation == "vertical",
-                  settings.domain, log)
+                  settings.domain, log, final=final)
+    if item.status == "skipped":
+        item.minutes = round((time.monotonic() - began) / 60, 1)
+        return
     item.status = "done" if final.get("status") == "done" else "failed"
     if item.status == "failed":
         item.error = final.get("error") or f"status {final.get('status')}"

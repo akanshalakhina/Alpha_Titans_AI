@@ -59,6 +59,13 @@ class Agent:
         artifact without a producer, an inputs hash, a confidence and its
         decisions attached.
         """
+        # Prefer the actual responding model over the configured default.
+        calls = getattr(span, "tool_calls", None)
+        if isinstance(calls, list) and hasattr(payload, "model"):
+            models = {c["model"] for c in calls if c.get("tool") == "model.response"
+                      and c.get("route") != "unavailable" and c.get("model") != "unknown"}
+            if models:
+                payload = payload.model_copy(update={"model": ", ".join(sorted(models))})
         art = Artifact(
             job_id=ctx.job.job_id, kind=self.produces, revision=revision,
             produced_by=self.id, inputs_hash=inputs_hash,

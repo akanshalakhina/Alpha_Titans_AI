@@ -401,11 +401,44 @@ class CandidateWindow(BaseModel):
     freeze_overlap: float = 0.0
 
 
+class ActionSequence(BaseModel):
+    """Observations in source seconds, derived only from the displayed panels."""
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    part: str = Field(min_length=1, max_length=60)
+    kind: Literal["pickup", "contact", "release", "attachment", "manual_demo", "motion_demo"]
+    pickup: float | None = Field(default=None, ge=0)
+    contact: float | None = Field(default=None, ge=0)
+    release: float | None = Field(default=None, ge=0)
+    result: float | None = Field(default=None, ge=0)
+    motion: tuple[float, float] | None = None
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+
+    @model_validator(mode="after")
+    def _ordered(self):
+        times = [t for t in (self.pickup, self.contact, self.release, self.result)
+                 if t is not None]
+        if self.motion is not None:
+            if not self.start <= self.motion[0] < self.motion[1] <= self.end:
+                raise ValueError("motion must have two ordered observations")
+        if (not self.start < self.end or times != sorted(set(times)) or
+                any(t < self.start or t > self.end for t in times)):
+            raise ValueError("invalid action chronology")
+        if self.kind == "attachment" and None in (self.contact, self.release, self.result):
+            raise ValueError("attachment requires contact, release and a later result")
+        if self.kind.endswith("demo") and self.motion is None:
+            raise ValueError("a demonstration must show a change")
+        if self.kind in ("pickup", "contact", "release") and getattr(self, self.kind) is None:
+            raise ValueError("missing action observation")
+        return self
+
+
 class InterestingMoment(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     at: float = Field(ge=0.0)           # clamped to the clip's real duration
     what: str
+    sequence: ActionSequence | None = None
 
 
 class VisionClip(BaseModel):
@@ -424,6 +457,8 @@ class VisionClip(BaseModel):
     actions: list[str] = Field(default_factory=list)
     scene_description: str = ""
     interesting_moments: list[InterestingMoment] = Field(default_factory=list)
+    temporal_frames: int = 0
+    temporal_strips: int = 0
     hook_score: float = Field(default=0.0, ge=0.0, le=100.0)
     visual_quality: float = Field(default=0.0, ge=0.0, le=100.0)
 
@@ -1521,6 +1556,41 @@ class Caption(BaseModel):
 
 # -------------------------------------------------------------- EditPlan
 
+class DetailMove(BaseModel):
+    """Three verified part centres in the cropped shot, and a safe zoom limit."""
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    part: str = Field(min_length=1, max_length=36)
+    centres: tuple[tuple[float, float], tuple[float, float], tuple[float, float]]
+    zoom: float = Field(ge=1.0, le=1.6)
+    peak: float = Field(default=0.5, ge=0.15, le=0.85)
+    pan: tuple[float, float, float] | None = None
+    # Padded union of the complete model across the shot, in source fractions.
+    guard: tuple[float, float, float, float] | None = None
+
+    @field_validator("guard")
+    @classmethod
+    def _valid_guard(cls, region):
+        if region is not None:
+            l, t, r, b = region
+            if not (0 <= l < r <= 1 and 0 <= t < b <= 1):
+                raise ValueError("invalid protected subject region")
+        return region
+
+    @field_validator("pan")
+    @classmethod
+    def _valid_pan(cls, xs):
+        if xs is not None and not all(0 <= value <= 1 for value in xs):
+            raise ValueError("invalid pan coordinates")
+        return xs
+
+    @field_validator("centres")
+    @classmethod
+    def _inside_image(cls, points):
+        if not all(0 <= v <= 1 for xy in points for v in xy):
+            raise ValueError("subject centre outside image")
+        return points
+
+
 class Segment(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -1535,6 +1605,7 @@ class Segment(BaseModel):
     reason: str = ""
     beat_index: int | None = Field(default=None, ge=1)
     subject_crop: tuple[int, int, int, int] | None = None
+    detail_move: DetailMove | None = None
 
     @field_validator("caption", mode="before")
     @classmethod
@@ -1576,7 +1647,43 @@ class Segment(BaseModel):
             "clip": self.clip_id, "start": round(self.start, 3),
             "end": round(self.end, 3), "caption": self.caption,
             "subject_crop": self.subject_crop, "beat": self.beat_index,
+            "camera": self.detail_move.model_dump() if self.detail_move else None,
         })
+
+
+class HookPanel(BaseModel):
+    """A cut selected from a numbered preview. The model supplies no paths."""
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    shot: int = Field(ge=1)
+    upper: str = Field(min_length=1, max_length=12)
+    lower: str = Field(min_length=1, max_length=14)
+    focus: int = Field(ge=0, le=100)
+
+    @field_validator("upper", "lower")
+    @classmethod
+    def short_label(cls, value):
+        import re
+        if (not re.fullmatch(r"[a-zA-Z0-9 .,!?&+-]+", value)
+                or not re.search(r"[a-zA-Z0-9]", value)):
+            raise ValueError("invalid visual hook line")
+        return " ".join(value.upper().split())
+
+
+class VisualHook(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    setup: HookPanel
+    reveal: HookPanel
+
+    @model_validator(mode="after")
+    def distinct(self):
+        if self.setup.shot == self.reveal.shot or self.setup.lower == self.reveal.lower:
+            raise ValueError("setup and reveal must be distinct")
+        return self
+
+    @property
+    def text(self):
+        return " ".join((self.setup.upper, self.setup.lower,
+                         self.reveal.upper, self.reveal.lower))
 
 
 class EditPlan(BaseModel):
@@ -1597,6 +1704,10 @@ class EditPlan(BaseModel):
     # Empty means "the renderer's default", which is what every plan made
     # before the Transition agent existed will say.
     xfade_list: list[str] = Field(default_factory=list)
+    # The short line drawn over the opening to make people stay (the
+    # editing director's `hook_line`). Empty: no hook line, as before.
+    hook_text: str = ""
+    visual_hook: VisualHook | None = None
 
     @field_validator("xfade_list", mode="before")
     @classmethod
@@ -1649,6 +1760,7 @@ class SegmentRenderSpec(BaseModel):
     orientation: Literal["vertical", "horizontal"]
     cache_key: str
     subject_crop: tuple[int, int, int, int] | None = None
+    detail_move: DetailMove | None = None
     # set when the shot is a story beat whose exact window was looked at
     beat_index: int | None = None
     # why the editor chose it; read by the finish step to find the reveal
@@ -1692,6 +1804,10 @@ class RenderSpec(BaseModel):
         return "vertical" if self.canvas[1] > self.canvas[0] else "horizontal"
     segments: list[SegmentRenderSpec]
     title: str = "ALPHA_TITANS"
+    # carried from the EditPlan to the manifest, where the finish step puts
+    # it on the opening glimpse
+    hook_text: str = ""
+    visual_hook: VisualHook | None = None
 
     # ---- audio -------------------------------------------------------
     # Compiled from the Music artifact, never authored by a model. These
@@ -1795,6 +1911,7 @@ class RenderResult(BaseModel):
     keep_audio: KeepAudio = "none"
     audio_track: str | None = None      # the wav music_stage actually made
     beat_error_s: float | None = None
+    visual_hook_applied: bool = False
 
     @property
     def wanted_audio(self) -> bool:
@@ -1874,9 +1991,12 @@ class ShotReview(BaseModel):
     caption: str = ""
     caption_ok: bool | None = None        # None => no caption, or not judged
     problem: str = ""
-    # share of the frame covered by hands or arms, 0-100; None when the
-    # reviewer did not say (older reviews, or an answer without it)
-    hands: float | None = Field(default=None, ge=0.0, le=100.0)
+    # share of the MODEL hidden behind hands, arms or anything else, 0-100;
+    # None when the reviewer did not say. Hands at work on a model that can
+    # still be seen do not count: watching it being built is the video.
+    blocked: float | None = Field(default=None, ge=0.0, le=100.0)
+    # an earlier shot of this video showing essentially the same picture
+    repeat_of: int | None = Field(default=None, ge=1)
 
 
 class VisualReview(BaseModel):
@@ -2391,6 +2511,8 @@ class PerformanceAnalysis(BaseModel):
     # without the id a number belongs to nobody.
     video_id: str = ""
     window_days: int = 0
+    first_day: str = ""
+    last_day: str = ""
     measured: list[MeasuredMetric] = Field(default_factory=list)
     # the publishing PLAN's status, when there is one - context for what the
     # operator does next, never a measure of reception
@@ -2534,6 +2656,7 @@ class CohortFinding(BaseModel):
     holdout_videos: int = 0
     holdout_lift: float | None = None   # None = nothing held out to check
     holdout_agrees: bool = False
+    view_difference_ci95: tuple[float, float] | None = None
 
 
 class LearningGate(BaseModel):
@@ -2622,6 +2745,7 @@ class Learning(BaseModel):
     configuration_changed: bool = False
     finding: CohortFinding | None = None
     approved_by: str = ""               # who, or "" for nobody
+    evidence_key: str = ""               # binds approval to this exact comparison
     performance_status: PerformanceStatus | None = None
 
     history: LearningHistory

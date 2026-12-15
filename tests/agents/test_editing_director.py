@@ -531,8 +531,11 @@ def test_the_shot_check_looks_around_the_hook_and_its_pick_is_used():
     _clip, cs = _quiet_then_busy()
     calls = []
 
-    def screen(clip, want, taken, purpose, include=None):
+    steady = []
+
+    def screen(clip, want, taken, purpose, include=None, **kw):
         calls.append(list(taken))
+        steady.append(kw.get("steady"))
         # the opening is the first call; later cuts get the usual search
         return (41.0, 45.0, 3.0, ["looked"]) if len(calls) == 1 else None
 
@@ -541,6 +544,8 @@ def test_the_shot_check_looks_around_the_hook_and_its_pick_is_used():
     assert (segs[0].start, segs[0].end) == (41.0, 45.0)
     # everything outside 37s..44s was closed to it
     assert (0.0, 37.0) in calls[0] and (44.0, 60.0) in calls[0]
+    # the opening may be a still view of the result; the next cut may not
+    assert steady[0] is True and steady[1] is False
 
 
 def test_when_the_shot_check_cannot_decide_the_anchored_start_is_used():
@@ -549,3 +554,87 @@ def test_when_the_shot_check_cannot_decide_the_anchored_start_is_used():
         _Span(), cs, PROPOSAL, {}, screen=lambda *a, **k: None,
         hook=("a.mp4", 40.0, "x"))
     assert segs[0].start == 39.5
+
+
+
+# ------------------------------------------------- build-first, with a hook
+
+def test_only_finished_model_beats_are_offered_a_still_view():
+    """13 Dec: the cut that showed him building it worked; the one made of
+    still views of the finished arm did not. Build steps are action."""
+    _clip, cs = _quiet_then_busy()
+    beats = [_NS(index=1, role="hook", clip_id="a.mp4", moment_ref=None,
+                 narrative="the finished arm lifts"),
+             _NS(index=2, role="develop", clip_id="a.mp4", moment_ref=None,
+                 narrative="the gripper goes on"),
+             _NS(index=3, role="payoff", clip_id="a.mp4", moment_ref=None,
+                 narrative="the arm picks up a brick")]
+    story = _NS(beats=beats, beat_for=lambda r: next(
+        (b for b in beats if b.role == r), None))
+    proposal = {"segments": [{"beat_index": b.index, "clip_id": "a.mp4",
+                              "target_seconds": 3.0, "reason": b.narrative}
+                             for b in beats]}
+    asked = []
+
+    def screen(clip, want, taken, purpose, include=None, steady=False):
+        asked.append((purpose, steady))
+        return None
+
+    EditingDirectorAgent()._segments_from_proposal(
+        _Span(), cs, proposal, {}, screen=screen, story=story)
+    assert asked == [("the finished arm lifts", True),
+                     ("the gripper goes on", False),
+                     ("the arm picks up a brick", True)]
+
+
+def test_the_hook_line_is_short_plain_and_drawable():
+    from agents.editing_director import HOOK_MAX_CHARS, hook_line
+    assert hook_line("Watch it: a robot's arm!") == "Watch it a robots arm!"
+    assert hook_line("  Building   a LEGO\ncrane  ") == "Building a LEGO crane"
+    long = hook_line("This tiny LEGO robot arm can lift far more than you think")
+    assert not long, "do not silently truncate the hook mid-question"
+    assert hook_line("What turns this gear?") == "What turns this gear?"
+    for bad in (None, 7, "", "Wow", "!!!", "\u0905\u0926\u094d\u092d\u0941\u0924"):
+        assert hook_line(bad) == ""
+
+
+def _hooked_reply(hook):
+    return llm_returning(json.dumps({
+        "strategy": "s", "opening_rationale": "r", "hook_text": hook,
+        "segments": [{"clip_id": "02_lively.mp4", "target_seconds": 4.0,
+                      "reason": "open"},
+                     {"clip_id": "01_calm.mp4", "target_seconds": 4.0,
+                      "reason": "then"}], "rejected": []}))
+
+
+def test_a_vertical_short_opens_with_the_hook_line(director_ctx, tracer_span):
+    ctx, clip_set = director_ctx
+    ctx.llm = _hooked_reply("Watch this crane come alive")
+    vertical = clip_set.model_copy(update={"canvas": (720, 1280),
+                                           "orientation": "vertical"})
+    plan = run(ctx, vertical, tracer_span).payload
+    assert plan.hook_text == "Watch this crane come alive"
+    assert plan.segments[0].caption == "Watch this crane come alive"
+
+
+def test_a_long_video_carries_the_hook_line_for_its_glimpse(director_ctx,
+                                                            tracer_span):
+    ctx, clip_set = director_ctx
+    ctx.llm = _hooked_reply("Watch this crane come alive")
+    plan = run(ctx, clip_set, tracer_span).payload
+    assert plan.hook_text == "Watch this crane come alive"
+    assert plan.segments[0].caption == "", "the glimpse carries it, not shot 1"
+
+
+def test_a_hook_line_the_reviewer_rejected_is_not_drawn_again(director_ctx,
+                                                              tracer_span):
+    ctx, clip_set = director_ctx
+    ctx.llm = _hooked_reply("Watch this crane come alive")
+    vertical = clip_set.model_copy(update={"canvas": (720, 1280),
+                                           "orientation": "vertical"})
+    request = RevisionRequest(from_attempt=1, target_agent="editing_director",
+                              issue="the hook line claims a demo",
+                              severity="high",
+                              constraints={"drop_hook_text": True})
+    plan = run(ctx, vertical, tracer_span, revision=1, request=request).payload
+    assert plan.hook_text == "" and plan.segments[0].caption == ""

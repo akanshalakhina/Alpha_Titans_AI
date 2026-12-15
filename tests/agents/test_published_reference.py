@@ -132,3 +132,27 @@ def test_the_wrong_query_is_reported_back_to_the_operator(client):
                                               encoding="utf-8")
     body = client.get(f"/api/v2/jobs/{JOB}/published").json()
     assert any("wrong.csv" in s for s in body["export_skipped"])
+
+
+def test_link_refresh_and_remove_recomputes_performance_and_learning(client):
+    from agents.store import shared_store
+    from agents.artifacts import Artifact, ContentStrategy, PerformanceAnalysis, Learning
+    store = shared_store(outputs=client.build.parent)
+    store.put(Artifact[ContentStrategy](job_id=JOB, kind="ContentStrategy",
+              produced_by="content_strategy", inputs_hash="test",
+              payload=ContentStrategy(strategy_type="reasoned", pacing="fast")))
+    report = client.exports / "week.csv"
+    header = "video_id,views,first_day,last_day,days_tracked\n"
+    report.write_text(header + f"{VID},200,2025-07-01,2025-07-07,7\n")
+    linked = _post(client, VID)
+    assert linked.json()["feedback"]["status"] == "measured"
+    assert store.get(JOB, "Learning", Learning).payload.history.usable_samples == 1
+    before = store.get(JOB, "PerformanceAnalysis", PerformanceAnalysis).payload
+    assert before.first_day == "2025-07-01" and before.window_days == 7
+    report.write_text(header + f"{VID},400,2025-07-01,2025-07-07,7\n")
+    refreshed = client.post(f"/api/v2/jobs/{JOB}/learning/refresh")
+    assert refreshed.json()["evidence_key"] != linked.json()["feedback"]["evidence_key"]
+    assert client.post(f"/api/v2/jobs/{JOB}/learning/approve").status_code == 409
+    client.delete(f"/api/v2/jobs/{JOB}/published")
+    assert store.get(JOB, "PerformanceAnalysis", PerformanceAnalysis).payload.status == "unavailable"
+    assert store.get(JOB, "Learning", Learning).payload.history.usable_samples == 0

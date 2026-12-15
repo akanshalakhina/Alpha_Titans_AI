@@ -37,7 +37,7 @@ from pathlib import Path
 
 from ..artifacts import (Animation, ClipAnalysisSet, EditPlan, Music,
                          RenderSpec,
-                         SegmentRenderSpec)
+                         SegmentRenderSpec, content_hash)
 from .analysis_tools import read_manifest, run_pipeline_stage
 from .pipeline_bridge import adapter_mod, build_video, extras_mod
 
@@ -84,6 +84,21 @@ def compile_render_spec(job_id: str, build_dir: str, src_dir: str,
     (`frontend/app.js`), so an agent build and a UI build treat the footage
     audio the same way.
     """
+    def part_key(segment):
+        if segment.index == 1 and question_card(plan):
+            return content_hash(["question-card-v1", segment.cache_key(), plan.canvas,
+                                 plan.hook_text, quality, framing])
+        if not plan.visual_hook or segment.index != 1:
+            if segment.detail_move:
+                from . import look_tools as look
+                return content_hash([segment.cache_key(), "frame-safe-v3", plan.canvas,
+                                     look._on("AT_DETAIL_CAMERA"), look._on("AT_ZOOM"),
+                                     look._on("AT_CINEMA_LIGHT"), look._on("AT_LOOK")])
+            return segment.cache_key()
+        from ..creative_hook import VERSION
+        return content_hash([VERSION, plan.canvas, plan.visual_hook.model_dump(),
+                             [s.cache_key() for s in plan.segments]])
+
     n_cuts = max(len(plan.segments) - 1, 1)
     by_segment = _overlays_by_segment(plan, animation)
     return RenderSpec(
@@ -98,6 +113,7 @@ def compile_render_spec(job_id: str, build_dir: str, src_dir: str,
         framing=framing if framing in ("fill", "fit") else "fill",
         xfade_list=list(plan.xfade_list) or ["fade"] * n_cuts,
         title=title,
+        hook_text=plan.hook_text, visual_hook=plan.visual_hook,
         music_source="generate" if music is not None else "none",
         mood=music.mood if music is not None else None,
         keep_audio=keep_audio,
@@ -105,8 +121,9 @@ def compile_render_spec(job_id: str, build_dir: str, src_dir: str,
             SegmentRenderSpec(
                 index=s.index, clip_id=s.clip_id, start=s.start, end=s.end,
                 duration=s.duration, caption=s.caption,
-                orientation=s.orientation, cache_key=s.cache_key(),
+                orientation=s.orientation, cache_key=part_key(s),
                 subject_crop=s.subject_crop, beat_index=s.beat_index,
+                detail_move=s.detail_move,
                 reason=s.reason or "",
                 overlays=by_segment.get(s.index, []),
             )
@@ -168,6 +185,12 @@ def _overlays_by_segment(plan: EditPlan,
     return out
 
 
+def question_card(spec):
+    return bool(not spec.visual_hook and spec.segments and spec.hook_text.endswith("?")
+                and spec.segments[0].caption == spec.hook_text
+                and len(spec.hook_text) <= 34 and spec.segments[0].duration >= 1.5)
+
+
 def project_manifest(spec: RenderSpec) -> dict:
     """Write the compatibility projection the existing stages read.
 
@@ -200,11 +223,14 @@ def project_manifest(spec: RenderSpec) -> dict:
             # as a narrow strip with blurred bars while the rest filled the
             # frame, and the finished video did not read as one piece.
             "orientation": (spec.canvas_orientation if spec.framing == "fill"
+                            and s.beat_index is None and "looked at:" not in s.reason
                             else s.orientation),
             **({"crop": list(s.subject_crop)} if s.subject_crop else {}),
+            **({"detail_move": s.detail_move.model_dump()} if s.detail_move else {}),
             # a looked-at window must render as looked at: no time-lapse
             # stretching it into footage nobody checked
-            **({"checked": True} if s.beat_index is not None else {}),
+            **({"checked": True} if s.beat_index is not None or
+               "looked at:" in s.reason else {}),
             "slowmo": False,
             "mean_ydif": 0.0,
             "reason": s.reason or "from the typed EditPlan",
@@ -214,6 +240,9 @@ def project_manifest(spec: RenderSpec) -> dict:
         for s in spec.segments
     ]
     m["_projected_from"] = "EditPlan"      # so nobody mistakes this for truth
+    m["hook_text"] = spec.hook_text
+    if spec.visual_hook:
+        m["segments"][0]["checked"] = True
     # the Video Editor's finish: a measured grade on every shot and, in a
     # long video, a time-lapse on a few middle shots (same slot length)
     from . import look_tools as _look
@@ -231,6 +260,8 @@ def project_manifest(spec: RenderSpec) -> dict:
     # one caption per manifest segment, in order: stage_cut zips them by
     # position, and the finish may have put the opening glimpse first
     caps = [s.get("caption") or "" for s in m["segments"]]
+    if question_card(spec):
+        caps[0] = ""
     (build_dir / "captions.json").write_text(json.dumps(caps, indent=2))
 
     # Graphics, beside the captions and in the same semantic shape: an

@@ -1,9 +1,12 @@
 """Hands in build footage.
 
-The motion score that picks shots rises with hands moving, so a build video
-became a run of hands. These check the four places that now push back: calm
-candidates are offered, hand share counts against a shot, hand-heavy shots
-are dropped or trimmed before rendering, and the review catches the rest.
+Hands BUILDING the model are what a build video is for (13 Dec: the cut that
+showed him building it was the one that worked; counting every hand against
+a shot left the same still view of the finished model, repeated). What
+spoils a shot is the model being HIDDEN. These check the places that measure
+it: the share of the model hidden counts against a candidate, still views
+are offered only for finished-model beats, shots that hide the model are
+dropped before rendering, and the review catches the rest - repeats too.
 """
 from __future__ import annotations
 
@@ -20,16 +23,17 @@ from test_shot_check import Reply, Span, busy_clip
 
 
 class HandSeer:
-    """A vision model that answers with the scores and hand shares given."""
+    """A vision model that answers with the scores and the share of the
+    model hidden given."""
 
-    def __init__(self, scores, hands):
-        self.scores, self.hands, self.calls = scores, hands, []
+    def __init__(self, scores, blocked):
+        self.scores, self.blocked, self.calls = scores, blocked, []
 
     def complete_json(self, prompt, max_tokens=300, images=None, **kw):
         self.calls.append((prompt, len(images or [])))
         answer = {"scores": self.scores}
-        if self.hands is not None:
-            answer["hands"] = self.hands
+        if self.blocked is not None:
+            answer["blocked"] = self.blocked
         return answer, Reply()
 
 
@@ -63,7 +67,7 @@ def test_calm_windows_are_the_steady_moments():
     assert ST.calm_windows(busy_clip(10.0), 20.0) == []
 
 
-def test_a_hand_heavy_candidate_loses_to_a_clean_one(monkeypatch):
+def test_a_candidate_hiding_the_model_loses_to_a_clear_one(monkeypatch):
     _frames(monkeypatch)
     monkeypatch.setattr(SC, "CANDIDATES", 4)
     monkeypatch.setattr(SC, "CALM_CANDIDATES", 0)
@@ -75,15 +79,26 @@ def test_a_hand_heavy_candidate_loses_to_a_clean_one(monkeypatch):
     assert any("about 10%" in note for note in got[3])
 
 
-def test_an_answer_without_hands_ranks_as_before():
-    scores, hands, _ = SC.rank_detail(HandSeer([2, 9], None), [b"a", b"b"], "x")
-    assert scores == [2.0, 9.0] and hands is None
-    scores, hands, _ = SC.rank_detail(HandSeer([2, 9], [10, "x"]), [b"a", b"b"], "x")
-    assert scores == [2.0, 9.0] and hands is None
-    assert SC.hand_adjusted(8.0, 30.0) == 7.0
-    assert SC.hand_adjusted(8.0, 80.0) == 3.0
-    assert SC.hand_adjusted(8.0, 15.0) == 8.0
-    assert SC.hand_adjusted(8.0, None) == 8.0
+def test_an_answer_without_the_hidden_share_ranks_as_before():
+    scores, blocked, _ = SC.rank_detail(HandSeer([2, 9], None), [b"a", b"b"], "x")
+    assert scores == [2.0, 9.0] and blocked is None
+    scores, blocked, _ = SC.rank_detail(HandSeer([2, 9], [10, "x"]), [b"a", b"b"], "x")
+    assert scores == [2.0, 9.0] and blocked is None
+    assert SC.occlusion_adjusted(8.0, 35.0) == 7.0
+    assert SC.occlusion_adjusted(8.0, 80.0) == 3.0
+    assert SC.occlusion_adjusted(8.0, 15.0) == 8.0
+    assert SC.occlusion_adjusted(8.0, None) == 8.0
+
+
+def test_hands_building_a_visible_model_cost_nothing():
+    """The prompt asks how much of the MODEL is hidden, and says hands at
+    work are good; a candidate with the model in full view keeps its score."""
+    seer = HandSeer([8, 6], [0, 70])
+    scores, blocked, _ = SC.rank_detail(seer, [b"a", b"b"], "fitting the arm")
+    assert scores == [8.0, 3.0] and blocked == [0.0, 70.0]
+    prompt = seer.calls[0][0]
+    assert "Hands assembling the model" in prompt and "MODEL" in prompt
+    assert SC.occlusion_adjusted(8.0, SC.BLOCK_FREE) == 8.0
 
 
 def test_a_steady_candidate_is_offered_and_can_win(monkeypatch):
@@ -93,7 +108,7 @@ def test_a_steady_candidate_is_offered_and_can_win(monkeypatch):
     clip = busy_clip()
     seer = HandSeer([6, 6, 9, 5], [55, 50, 0, 40])
     got = SC.choose(seer, Span(), clip, 6.0, [], "the finished model",
-                    (1920, 1080), "fill")
+                    (1920, 1080), "fill", steady=True)
     assert seer.calls[0][1] == 4
     spread = clip.technical.duration / 4
     busy = [(a, b) for a, b, _ in ST.top_windows(clip, 6.0, k=2, spread=spread)]
@@ -120,19 +135,32 @@ def test_punch_in_keeps_the_whole_model_and_the_frame_shape(monkeypatch):
     assert SC.punch_in_crop((1920, 1080), (1920, 1080), [30, 20, "x", 80]) is None
 
 
-def test_preflight_drops_hand_heavy_shots_and_breaks_runs(monkeypatch):
+def test_a_build_step_is_not_offered_a_still_view(monkeypatch):
+    """Only the opening, payoff and ending may be a still view: a build
+    step is chosen from the moments where something happens."""
+    _frames(monkeypatch)
+    monkeypatch.setattr(SC, "CANDIDATES", 2)
+    monkeypatch.setattr(SC, "CALM_CANDIDATES", 2)
+    seer = HandSeer([6, 7], [0, 0])
+    SC.choose(seer, Span(), busy_clip(), 6.0, [], "fitting the gear",
+              (1920, 1080), "fill")
+    assert seer.calls[0][1] == 2
+    assert SC.SCREEN_CALM == 0, "length inserts are build moments too"
+
+
+def test_preflight_drops_shots_that_hide_the_model_and_breaks_runs(monkeypatch):
     monkeypatch.setenv("AT_SHOT_CHECK", "1")
     monkeypatch.setenv("AT_MAX_PUNCH_IN", "1.35")
     monkeypatch.setattr(SC, "strip_jpeg", lambda *_: b"image")
     shots = [_shot(1, 1), _shot(2), _shot(3, 2), _shot(4), _shot(5, 3),
              _shot(6, 4), _shot(7, 5)]
-    rows = [{"clear": True, "hands": 0},
-            {"clear": True, "hands": 70},                          # insert
-            {"clear": True, "hands": 40, "box": [30, 20, 70, 80]},
-            {"clear": True, "hands": 30},                          # insert
-            {"clear": True, "hands": 30},
-            {"clear": True, "hands": 65},                          # a forearm
-            {"clear": True, "hands": 10, "result": True}]
+    rows = [{"clear": True, "blocked": 0},
+            {"clear": True, "blocked": 70},                        # insert
+            {"clear": True, "blocked": 40, "box": [30, 20, 70, 80]},
+            {"clear": True, "blocked": 38},                        # insert
+            {"clear": True, "blocked": 45},
+            {"clear": True, "blocked": 65},                        # a forearm
+            {"clear": True, "blocked": 10, "result": True}]
     ctx = Mock()
     ctx.llm.complete_json.return_value = ({"shots": rows}, None)
     clips = Mock()
@@ -146,30 +174,65 @@ def test_preflight_drops_hand_heavy_shots_and_breaks_runs(monkeypatch):
     assert sum("dropped" in note for note in span.notes) == 3
 
 
-def test_the_review_marks_a_shot_of_mostly_hands_as_weak(monkeypatch):
-    monkeypatch.setenv("AT_VISUAL_REVIEW", "1")
-    monkeypatch.setattr(SC, "strip_jpeg", lambda *_: b"frame")
-    edit = EditPlan(segments=[_shot(i, i) for i in range(1, 4)],
-                    total_duration=12.0, target_seconds=12.0, canvas=(1920, 1080))
+def _review(rows, n=3, hook_text=""):
+    segments = [_shot(i, i) for i in range(1, n + 1)]
+    if hook_text:
+        segments[0] = segments[0].model_copy(update={"caption": hook_text})
+    edit = EditPlan(segments=segments, total_duration=4.0 * n,
+                    target_seconds=4.0 * n, canvas=(1920, 1080),
+                    hook_text=hook_text)
     ctx = Mock()
     ctx.job.settings.transition_duration = 0.0
-    ctx.llm.complete_json.return_value = ({"shots": [
-        {"score": 9, "hands": 5}, {"score": 7, "hands": 70},
-        {"score": 8, "hands": 30}]}, None)
+    ctx.llm.complete_json.return_value = ({"shots": rows}, None)
     agent = VR.VisualReviewAgent()
     agent.wrap = lambda ctx, payload, **kw: payload
-    review = agent.execute(ctx, Mock(), SimpleNamespace(video_path="stub"), edit, 1)
+    return agent.execute(ctx, Mock(), SimpleNamespace(video_path="stub"), edit, 1), ctx
+
+
+def test_the_review_marks_a_shot_hiding_the_model_as_weak(monkeypatch):
+    monkeypatch.setenv("AT_VISUAL_REVIEW", "1")
+    monkeypatch.setattr(SC, "strip_jpeg", lambda *_: b"frame")
+    review, _ = _review([{"score": 9, "blocked": 5}, {"score": 7, "blocked": 70},
+                         {"score": 8, "blocked": 30}])
     assert review.weak == [2]
-    assert [s.hands for s in review.shots] == [5.0, 70.0, 30.0]
-    assert review.ratings["hand_free"] == round(max(0.0, 100.0 - 1.25 * 35.0), 1)
-    assert "hand-heavy: #2" in review.summary
+    assert [s.blocked for s in review.shots] == [5.0, 70.0, 30.0]
+    assert review.ratings["model_visible"] == round(max(0.0, 100.0 - 1.25 * 35.0), 1)
+    assert "model hidden: #2" in review.summary
 
 
-def test_the_critic_scores_hands():
+def test_the_review_re_cuts_a_repeated_picture_but_not_the_payoff(monkeypatch):
+    """20 Jul: the same still view of the finished arm, seven times."""
+    monkeypatch.setenv("AT_VISUAL_REVIEW", "1")
+    monkeypatch.setattr(SC, "strip_jpeg", lambda *_: b"frame")
+    review, _ = _review([{"score": 8, "blocked": 0},
+                         {"score": 8, "blocked": 0, "repeat_of": 1},
+                         {"score": 8, "blocked": 0},
+                         {"score": 8, "blocked": 0, "repeat_of": 1}], n=4)
+    assert review.weak == [2], "the last shot may return to the finished model"
+    assert [s.repeat_of for s in review.shots] == [None, 1, None, 1]
+    assert "repeats: #2" in review.summary
+    # a repeat can only point back, never at itself or ahead
+    rows = VR.parse({"shots": [{"score": 5, "repeat_of": 1},
+                               {"score": 5, "repeat_of": 2},
+                               {"score": 5, "repeat_of": True}]}, 3)
+    assert [r["repeat_of"] for r in rows] == [None, None, None]
+
+
+def test_the_reviewer_is_told_which_caption_is_the_hook_line(monkeypatch):
+    monkeypatch.setenv("AT_VISUAL_REVIEW", "1")
+    monkeypatch.setattr(SC, "strip_jpeg", lambda *_: b"frame")
+    review, ctx = _review([{"score": 8, "caption_matches": True}, {"score": 8},
+                           {"score": 8}], hook_text="Building a robot arm")
+    prompt = ctx.llm.complete_json.call_args[0][0]
+    assert "1. caption: hook line: Building a robot arm" in prompt
+    assert review.shots[0].caption_ok is True
+
+
+def test_the_critic_scores_how_much_of_the_model_shows():
     review = VisualReview(
-        attempt=1, reviewed=True, mean_score=9.0, ratings={"hand_free": 50.0},
+        attempt=1, reviewed=True, mean_score=9.0, ratings={"model_visible": 50.0},
         shots=[ShotReview(index=1, clip_id="a.mp4", start=10, end=14, at=0,
-                          score=9, hands=40)])
+                          score=9, blocked=40)])
     edit = EditPlan(segments=[_shot(1, 1)], total_duration=4.0,
                     target_seconds=4.0, canvas=(1920, 1080))
     critic = CriticAgent()
@@ -180,7 +243,7 @@ def test_the_critic_scores_hands():
     result, _ = critic.execute(Mock(), Mock(), render, edit, Mock(), 1, 1, 1,
                                visual=review)
     scores = {c.dimension: c.score for c in result.creative}
-    assert scores["hand_free"] == 50.0
+    assert scores["model_visible"] == 50.0
     assert result.overall_score == round((90 * 20 + 50 * 10) / 30, 1)
 
 
@@ -236,14 +299,15 @@ def test_the_moment_vision_timed_is_ranked_with_the_rest(monkeypatch):
     clip = busy_clip()
     seer = HandSeer([9, 6, 6, 5], [5, 50, 40, 10])
     got = SC.choose(seer, Span(), clip, 6.0, [], "the finished plane",
-                    (1920, 1080), "fill", include=[(30.0, 36.0, 1.0)])
+                    (1920, 1080), "fill", include=[(30.0, 36.0, 1.0)],
+                    steady=True)
     assert seer.calls[0][1] == 4, "anchored + two busy + one steady"
     assert (got[0], got[1]) == (30.0, 36.0)
     assert any("chose #1" in note for note in got[3])
     # a window overlapping one already taken is never offered
     seer = HandSeer([5, 5, 5], [0, 0, 0])
     SC.choose(seer, Span(), clip, 6.0, [(29.0, 40.0)], "x", (1920, 1080),
-              "fill", include=[(30.0, 36.0, 1.0)])
+              "fill", include=[(30.0, 36.0, 1.0)], steady=True)
     assert seer.calls[0][1] == 3
 
 
@@ -287,9 +351,9 @@ def test_a_clear_opening_is_not_re_cut_for_motion(monkeypatch):
     review = VisualReview(
         attempt=1, reviewed=True, mean_score=7.0,
         shots=[ShotReview(index=1, clip_id="a.mp4", start=10, end=14, at=0,
-                          score=8, hands=10),
+                          score=8, blocked=10),
                ShotReview(index=2, clip_id="a.mp4", start=20, end=24, at=4,
-                          score=6, hands=20)])
+                          score=6, blocked=20)])
     edit = EditPlan(segments=[_shot(1, 1), _shot(2, 2)], total_duration=8.0,
                     target_seconds=8.0, canvas=(1920, 1080))
     critic = CriticAgent()
@@ -303,7 +367,7 @@ def test_a_clear_opening_is_not_re_cut_for_motion(monkeypatch):
     assert "nothing is left to re-cut" in result.summary
 
     unclear = review.model_copy(update={"shots": [
-        review.shots[0].model_copy(update={"score": 5.0, "hands": 35.0}),
+        review.shots[0].model_copy(update={"score": 5.0, "blocked": 35.0}),
         review.shots[1]]})
     result, request = critic.execute(Mock(), Mock(), render, edit, Mock(), 1, 0, 2,
                                      visual=unclear)
