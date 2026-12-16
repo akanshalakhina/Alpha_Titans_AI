@@ -1072,3 +1072,34 @@ def test_one_outlier_cannot_win_the_bootstrap():
     assert finding.effect > 0.1 and finding.view_difference_ci95[0] <= 0
     h = history(performance_reports=30, usable_samples=30, window_days=45)
     assert next(g for g in _gates(h, finding) if g.gate == "practical_effect").state == "failed"
+
+
+def test_creative_rejections_are_recorded_as_feedback(learn_ctx, tracer_span):
+    """A held or rewritten cut leaves its reason in the Learning report;
+    PASS rows and malformed rows are not invented into feedback."""
+    reviews = [
+        {"decision": "REWRITE", "score": 61.0, "round": 1, "attempt": 1,
+         "reason": "Opening is a static, small gearbox", "issues": ["hook", "pace"]},
+        {"decision": "HOLD", "score": 48.0, "round": 2, "attempt": 1,
+         "reason": "No distinct setup and result", "review_only_plan": "plan-2"},
+        {"decision": "PASS", "score": 82.0, "reason": "fine"},
+        {"decision": "HOLD", "reason": ""},
+        "garbage",
+    ]
+    with tracer_span(learn_ctx, "learning") as span:
+        art = LearningAgent().execute(learn_ctx, span, performance=a_performance(),
+                                      strategy=a_strategy(), plan=an_edit(),
+                                      critic=a_critic(), publishing=a_plan(),
+                                      creative_reviews=reviews)
+    fb = art.payload.creative_feedback
+    assert [f.decision for f in fb] == ["REWRITE", "HOLD"]
+    assert fb[0].issues == ["hook", "pace"] and fb[0].score == 61.0
+    assert fb[1].review_draft_rendered is True
+    # recording feedback never approves, learns or changes configuration
+    assert art.payload.configuration_changed is False
+    assert art.payload.learned is False
+    rows = [r for r in learn_ctx.tracer.for_job(learn_ctx.job.job_id)
+            if r["node"] == "learning"]
+    tools = [t for r in rows for t in r["tool_calls"]]
+    recorded = [t for t in tools if t["tool"] == "learning.creative_feedback"]
+    assert recorded and recorded[0]["held"] == 1 and recorded[0]["rejections"] == 2

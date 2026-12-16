@@ -849,3 +849,44 @@ def test_sequence_is_handed_to_editor_and_rewrite():
     options = creative_hook.alternative_windows(SimpleNamespace(segments=shots[:1]), clips,
                                                  {}, vision=vision)
     assert any(s.reason.startswith("temporal:") for s, fresh in options.values() if fresh)
+
+
+def test_temporal_long_clip_decodes_only_the_strip_windows(monkeypatch):
+    """A long clip reuses the clip-analysis motion series; ffmpeg sees only
+    short windows around the chosen moments, never the whole clip."""
+    import subprocess
+    from types import SimpleNamespace
+    from agents.tools import temporal
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return SimpleNamespace(stdout=b"", stderr=b"")   # no frames: no strips
+    monkeypatch.setattr(temporal.subprocess, "run", fake_run)
+    fps, duration = 10.0, 3600.0
+    series = [8.0 if int(i / fps) % 300 in range(40, 43) else 0.2
+              for i in range(int(duration * fps))]
+    strips, measured = temporal.scan("clip.mov", duration, 8, motion=(series, fps))
+    assert measured == len(series) and strips == []
+    assert 1 <= len(calls) <= 8
+    spans = [float(c[c.index("-t") + 1]) for c in calls]
+    assert all(abs(s - temporal.SPAN) < 1e-6 for s in spans)
+    assert sum(spans) < 60   # versus 3600 s for a full decode
+
+
+def test_temporal_windowed_strips_map_panels_to_clip_time(lively_clip, monkeypatch):
+    from agents.tools import temporal
+    monkeypatch.setattr(temporal, "WINDOWED_AFTER", 1.0)
+    series = [0.2] * 30 + [9.0] * 10 + [0.2] * 20      # 10 samples/s over 6 s
+    strips, measured = temporal.scan(lively_clip, 6, 1, motion=(series, 10.0))
+    assert measured == 60
+    assert len(strips) == 1 and len(strips[0].times) == 12
+    assert 0 <= strips[0].times[0] < strips[0].times[-1] < 6
+    assert strips[0].jpeg.startswith(b"\xff\xd8")
+
+
+def test_temporal_without_a_usable_series_falls_back_to_a_full_scan(lively_clip, monkeypatch):
+    from agents.tools import temporal
+    monkeypatch.setattr(temporal, "WINDOWED_AFTER", 1.0)
+    strips, measured = temporal.scan(lively_clip, 6, 1, motion=([1.0, 2.0], 10.0))
+    assert measured == 180          # every decoded frame, as before

@@ -37,6 +37,17 @@ VM, or a second one, does not make the same video twice. A day that fails
 `MAX_ATTEMPTS` times gets `FAILED.json` instead and is left for a person:
 retrying a broken day forever would also block every day after it.
 
+Only TECHNICAL failures are retried, and only the items that failed: a
+day whose long video was delivered but whose second Short crashed re-runs
+just that Short next pass (`--only`), with the window it was planned with.
+Delivered items and creatively held items are never rebuilt. After
+`MAX_ATTEMPTS` a day that delivered something is closed with `DONE.json`
+naming what was given up on; one that delivered nothing gets `FAILED.json`.
+When the Creative Director held every cut and no review draft could be
+rendered, the same footage would be held again, so the day is closed at
+once with `HELD.json` (the reasons, for a person to review) and no attempt
+is counted.
+
 ONE PASS AT A TIME
 ------------------
 A video takes minutes to build and cron does not wait. A lock file stops a
@@ -73,7 +84,7 @@ VIDEO_EXT = {".mov", ".mp4", ".m4v", ".mkv", ".webm", ".avi"}
 
 # clean/YYYY/MM/DD/<file> - the guide's layout, and nothing else
 _CLEAN = re.compile(r"/clean/(\d{4})/(\d{2})/(\d{2})/([^/]+)$")
-_FINISHED = re.compile(r"/finished/(\d{4})/(\d{2})/(\d{2})/(DONE|FAILED)\.json$")
+_FINISHED = re.compile(r"/finished/(\d{4})/(\d{2})/(\d{2})/(DONE|FAILED|HELD)\.json$")
 
 
 # ------------------------------------------------------------- gcloud
@@ -226,8 +237,76 @@ def _sync_music(log) -> None:
             "using what is already on the VM")
 
 
-def build_day(day: str, log=print) -> dict:
-    """Copy, build, deliver one shooting day. Returns the record written."""
+class CreativeHold(RuntimeError):
+    """Every cut was held by the Creative Director: not worth a retry."""
+
+    def __init__(self, message: str, record: dict):
+        super().__init__(message)
+        self.record = record
+
+
+class ItemsFailed(RuntimeError):
+    """Some items failed for a technical reason. Only those are retried;
+    what was delivered or creatively held is kept as it is."""
+
+    def __init__(self, message: str, failed: list[str] | None, record: dict,
+                 delivered: int = 0):
+        super().__init__(message)
+        self.failed = failed          # None: the package itself did not run
+        self.record = record
+        self.delivered = delivered    # videos of this day already in the bucket
+
+
+def _sort(items: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+    """(delivered, creatively held, technically failed), per item.
+
+    A held cut whose review draft was rendered has a video: it is delivered
+    for private review. A held cut with no draft is left for a person and is
+    never retried. Anything else without a video is a technical failure.
+    """
+    delivered = [i for i in items if i.get("video")]
+    held = [i for i in items if not i.get("video") and i.get("verdict") == "HOLD"]
+    failed = [i for i in items if not i.get("video") and i.get("verdict") != "HOLD"]
+    return delivered, held, failed
+
+
+def _all_held(items: list[dict]) -> bool:
+    delivered, held, failed = _sort(items)
+    return bool(held) and not delivered and not failed
+
+
+def _retry_file() -> Path:
+    return WORK_ROOT / "logs" / "bucket_cycle_retry.json"
+
+
+def _retries() -> dict:
+    try:
+        return json.loads(_retry_file().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_retries(r: dict) -> None:
+    _retry_file().parent.mkdir(parents=True, exist_ok=True)
+    _retry_file().write_text(json.dumps(r, indent=2))
+
+
+def _record(job: str, day: str, rc: int, items: list[dict], began: float) -> dict:
+    return {"job_id": job, "day": day, "exit_code": rc,
+            "items": [{k: i.get(k) for k in ("job_id", "kind", "status",
+                                             "verdict", "score", "error")}
+                      for i in items],
+            "minutes": round((time.monotonic() - began) / 60, 1),
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "files": []}
+
+
+def build_day(day: str, log=print, only: list[str] | None = None) -> dict:
+    """Copy, build, deliver one shooting day. Returns the record written.
+
+    `only` re-runs just those items of the day's package (a technical retry);
+    everything already delivered or creatively held is left untouched.
+    """
     job = job_id_for(day)
     src = WORK_ROOT / "clean" / day
     src.mkdir(parents=True, exist_ok=True)
@@ -236,17 +315,22 @@ def build_day(day: str, log=print) -> dict:
 
     run_log = WORK_ROOT / "logs" / f"{job}.log"
     run_log.parent.mkdir(parents=True, exist_ok=True)
-    log(f"[{job}] building a package: 1 long + {SHORTS} Short(s) "
-        f"(log: {run_log})")
+    if only:
+        log(f"[{job}] retrying only {', '.join(only)} (log: {run_log})")
+    else:
+        log(f"[{job}] building a package: 1 long + {SHORTS} Short(s) "
+            f"(log: {run_log})")
     began = time.monotonic()
     _refresh_insights(log)
     _sync_music(log)
     server = Path(__file__).resolve().parents[1]
+    cmd = [sys.executable, "-m", "agents.runner", "package", "--src",
+           str(src), "--job-id", job, "--shorts", str(SHORTS)]
+    if only:
+        cmd += ["--only", ",".join(only)]
     with run_log.open("a", encoding="utf-8") as fh:
         rc = subprocess.run(
-            [sys.executable, "-m", "agents.runner", "package", "--src",
-             str(src), "--job-id", job, "--shorts", str(SHORTS)],
-            cwd=server, stdout=fh, stderr=subprocess.STDOUT,
+            cmd, cwd=server, stdout=fh, stderr=subprocess.STDOUT,
             env={**os.environ, "AT_MUSIC_DIR": str(music_dir())},
             timeout=RUN_TIMEOUT_S).returncode
 
@@ -257,21 +341,16 @@ def build_day(day: str, log=print) -> dict:
         pkg = json.loads((pkg_dir / PACKAGE_FILE).read_text("utf-8"))
     except (OSError, ValueError):
         pkg = {"items": []}
-    made = [i for i in pkg.get("items", []) if i.get("video")]
-    record = {"job_id": job, "day": day, "exit_code": rc,
-              "items": [{k: i.get(k) for k in ("job_id", "kind", "status",
-                                               "verdict", "score", "error")}
-                        for i in pkg.get("items", [])],
-              "minutes": round((time.monotonic() - began) / 60, 1),
-              "finished_at": datetime.now(timezone.utc).isoformat(),
-              "files": []}
-    if not made:
-        raise RuntimeError(f"[{job}] no video was produced (exit {rc}); "
-                           f"see {run_log}")
-
+    items = pkg.get("items", [])
+    record = _record(job, day, rc, items, began)
+    if not items:
+        raise ItemsFailed(f"[{job}] no video was produced (exit {rc}); "
+                          f"see {run_log}", None, record)
+    delivered, held, failed = _sort(items)
+    fresh = [i for i in delivered if not only or i["job_id"] in only]
     dest = f"{BUCKET}/finished/{day_path(day)}/"
     names = []
-    for it in made:
+    for it in fresh:
         name = it["job_id"]
         names.append((it["video"], f"{name}.mp4"))
         for key, suffix in (("branded", "_branded.mp4"),
@@ -292,8 +371,19 @@ def build_day(day: str, log=print) -> dict:
         shutil.copy2(path, work / name)
         _gs("cp", path, dest + name)
         record["files"].append(name)
+    if fresh:
+        log(f"[{job}] delivered: {len(fresh)} video(s) -> {dest}")
+    if failed:
+        raise ItemsFailed(f"[{job}] {len(failed)} item(s) failed: "
+                          + ", ".join(i["job_id"] for i in failed)
+                          + f"; see {run_log}",
+                          [i["job_id"] for i in failed], record,
+                          delivered=len(delivered))
+    if not delivered:
+        raise CreativeHold(f"[{job}] every cut was held by creative review; "
+                           f"left for manual review (see {run_log})", record)
     _put_json(record, dest + "DONE.json")            # LAST: the day is closed
-    log(f"[{job}] done: {len(made)} video(s) -> {dest}")
+    log(f"[{job}] done: {len(delivered)} video(s) -> {dest}")
     return record
 
 
@@ -338,24 +428,52 @@ def main(argv: list[str] | None = None) -> int:
     failed = 0
     with Lock(WORK_ROOT / "logs" / "bucket_cycle.lock"):
         tries = _attempts()
+        retry = _retries()
         for day in todo[:args.limit]:
+            dest = f"{BUCKET}/finished/{day_path(day)}/"
             try:
-                build_day(day)
+                build_day(day, only=retry.get(day) or None)
                 tries.pop(day, None)
+                retry.pop(day, None)
+            except CreativeHold as held:
+                # A creative rejection: no retry, no attempt counted.
+                tries.pop(day, None)
+                retry.pop(day, None)
+                _put_json({**held.record, "held": True, "reason": str(held)},
+                          dest + "HELD.json")
+                print(f"{held} (HELD.json)", file=sys.stderr)
             except Exception as exc:                    # noqa: BLE001
                 failed += 1
                 tries[day] = tries.get(day, 0) + 1
+                record = getattr(exc, "record", None)
+                items = getattr(exc, "failed", None)
+                if items:
+                    retry[day] = items          # next pass: only these
+                else:
+                    retry.pop(day, None)        # next pass: the whole day
                 print(f"[{job_id_for(day)}] attempt {tries[day]} failed: "
                       f"{exc}", file=sys.stderr)
                 if tries[day] >= MAX_ATTEMPTS:
-                    _put_json({"job_id": job_id_for(day), "day": day,
-                               "error": str(exc)[-2000:],
-                               "attempts": tries[day],
-                               "at": datetime.now(timezone.utc).isoformat()},
-                              f"{BUCKET}/finished/{day_path(day)}/FAILED.json")
-                    print(f"[{job_id_for(day)}] left for a person "
-                          f"(FAILED.json)", file=sys.stderr)
+                    if getattr(exc, "delivered", 0):
+                        # Something was delivered: close the day with what
+                        # there is, the failed items named in DONE.json.
+                        _put_json({**record, "gave_up_on": items or []},
+                                  dest + "DONE.json")
+                        print(f"[{job_id_for(day)}] closed with "
+                              f"{len(items or [])} item(s) left failed",
+                              file=sys.stderr)
+                    else:
+                        _put_json({"job_id": job_id_for(day), "day": day,
+                                   "error": str(exc)[-2000:],
+                                   "attempts": tries[day],
+                                   "at": datetime.now(timezone.utc).isoformat()},
+                                  dest + "FAILED.json")
+                        print(f"[{job_id_for(day)}] left for a person "
+                              f"(FAILED.json)", file=sys.stderr)
+                    tries.pop(day, None)
+                    retry.pop(day, None)
             _save_attempts(tries)
+            _save_retries(retry)
     return 1 if failed else 0
 
 

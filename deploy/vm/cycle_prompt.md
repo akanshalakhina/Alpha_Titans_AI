@@ -15,6 +15,8 @@ Your job, in order:
    - Anything else (missing clips, ffmpeg, disk, permission denied, a
      Python traceback): do not retry. A day that fails twice is marked
      FAILED.json and left for a person, which is correct.
+   - A creative hold (every cut held by creative review, HELD.json
+     written): never retry. That is a review decision, not a failure.
 
 Rules:
 - Never edit or delete code, footage or outputs. Never touch any bucket

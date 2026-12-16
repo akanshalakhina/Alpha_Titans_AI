@@ -344,6 +344,9 @@ def _cli() -> int:
     k.add_argument("--root")
     k.add_argument("--shorts", type=int, default=3)
     k.add_argument("--no-long", action="store_true")
+    k.add_argument("--only", default="",
+                   help="comma-separated item ids to re-run from the package "
+                        "already on disk (technical retries); others are kept")
     k.add_argument("--max-revisions", type=int, default=2)
     k.add_argument("--resolution", default="1080p",
                    choices=["720p", "1080p", "1440p", "4k"])
@@ -415,7 +418,8 @@ def _cli() -> int:
                                domain=args.domain)
         rec = run_package(Path(args.src), args.job_id, shorts=args.shorts,
                           long=not args.no_long, base_settings=settings,
-                          root=root, max_revisions=args.max_revisions)
+                          root=root, max_revisions=args.max_revisions,
+                          only={s for s in args.only.split(",") if s} or None)
         print()
         print("=" * 70)
         for it in rec["items"]:

@@ -41,7 +41,7 @@ import os
 import shutil
 import subprocess
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 VIDEO_EXT = (".mov", ".mp4", ".m4v", ".avi", ".mkv")
@@ -479,6 +479,13 @@ def _run_item(item: Item, settings, llm, log, root, max_revisions) -> None:
             return
     _package_item(item, build, settings.orientation == "vertical",
                   settings.domain, log, final=final)
+    held = final.get("creative_hold")
+    if held:
+        # A creatively rejected cut is only ever a private review copy: it
+        # keeps the HOLD verdict whatever the critic scored the render.
+        item.status, item.verdict = "skipped", "HOLD"
+        item.error = ("Needs review (creative hold, not approved): " + held)
+        log(f"[{item.job_id}] {item.error}")
     if item.status == "skipped":
         item.minutes = round((time.monotonic() - began) / 60, 1)
         return
@@ -492,9 +499,15 @@ def _run_item(item: Item, settings, llm, log, root, max_revisions) -> None:
 
 def run_package(src, package_id: str, *, shorts: int = DEFAULT_SHORTS,
                 long: bool = True, base_settings=None, llm=None, root=None,
-                max_revisions: int = 2, log=print) -> dict:
+                max_revisions: int = 2, log=print,
+                only: set[str] | None = None) -> dict:
     """Make the whole package for one folder of footage. Returns the record
-    also written to `outputs/<package_id>/package.json`."""
+    also written to `outputs/<package_id>/package.json`.
+
+    `only` re-runs just those items of the package already on disk, with the
+    windows they were planned with: a technically failed Short is retried
+    without re-rendering the long video, a delivered Short or a creatively
+    held cut. Every other item keeps its recorded outcome unchanged."""
     from .artifacts import JobSettings
     from .runner import job_paths
     from .tools.llm_tools import LLMClient
@@ -506,6 +519,9 @@ def run_package(src, package_id: str, *, shorts: int = DEFAULT_SHORTS,
     if not clips:
         raise RuntimeError(f"no video clips in {src}")
     total = sum(d for _, d in clips)
+    if only:
+        return _rerun_items(src, package_id, clips, total, base, llm, root,
+                            max_revisions, log, set(only))
     windows = plan_windows(clips, shorts) if shorts > 0 else []
     focus_notes: list[dict] = []
     if windows and os.environ.get("AT_SHORT_FOCUS", "on").lower() not in (
@@ -545,30 +561,70 @@ def run_package(src, package_id: str, *, shorts: int = DEFAULT_SHORTS,
     log(f"package {package_id}: {len(clips)} clip(s), {total:.0f}s -> "
         f"{'1 long + ' if long else ''}{len(windows)} Short(s)")
     for item in items:
-        try:
-            if item.kind == "long":
-                st = base.model_copy(update={
-                    "orientation": "horizontal",
-                    "target_seconds": base.target_seconds or long_target(total)})
-                src_dir, _b = job_paths(item.job_id, root)
-                if not any(src_dir.glob("*")):
-                    src_dir.mkdir(parents=True, exist_ok=True)
-                    for p, _d in clips:       # link, never copy the day twice
-                        t = src_dir / p.name
-                        try:
-                            t.hardlink_to(p)
-                        except OSError:
-                            shutil.copy2(p, t)
-            else:
-                st = base.model_copy(update={"orientation": "vertical",
-                                             "target_seconds": None})
-                src_dir, _b = job_paths(item.job_id, root)
-                cut_window([Piece(**p) for p in item.pieces], src_dir)
-            _run_item(item, st, llm, log, root, max_revisions)
-        except Exception as e:                 # noqa: BLE001
-            item.status, item.error = "failed", str(e)[:400]
-            log(f"[{item.job_id}] FAILED: {item.error}")
+        _build_item(item, clips, total, base, llm, log, root, max_revisions)
         save()
+    return _finish_package(record, items, save, pkg_dir, package_id, out, log)
+
+
+def _build_item(item, clips, total, base, llm, log, root, max_revisions):
+    from .runner import job_paths
+    try:
+        if item.kind == "long":
+            st = base.model_copy(update={
+                "orientation": "horizontal",
+                "target_seconds": base.target_seconds or long_target(total)})
+            src_dir, _b = job_paths(item.job_id, root)
+            if not any(src_dir.glob("*")):
+                src_dir.mkdir(parents=True, exist_ok=True)
+                for p, _d in clips:       # link, never copy the day twice
+                    t = src_dir / p.name
+                    try:
+                        t.hardlink_to(p)
+                    except OSError:
+                        shutil.copy2(p, t)
+        else:
+            st = base.model_copy(update={"orientation": "vertical",
+                                         "target_seconds": None})
+            src_dir, _b = job_paths(item.job_id, root)
+            cut_window([Piece(**p) for p in item.pieces], src_dir)
+        _run_item(item, st, llm, log, root, max_revisions)
+    except Exception as e:                 # noqa: BLE001
+        item.status, item.error = "failed", str(e)[:400]
+        log(f"[{item.job_id}] FAILED: {item.error}")
+
+
+def _rerun_items(src, package_id, clips, total, base, llm, root,
+                 max_revisions, log, only):
+    from .runner import job_paths
+    _s, pkg_dir = job_paths(package_id, root)
+    out = pkg_dir / PACKAGE_FILE
+    record = json.loads(out.read_text(encoding="utf-8"))
+    names = {f.name for f in fields(Item)}
+    items = [Item(**{k: v for k, v in row.items() if k in names})
+             for row in record.get("items") or []]
+    unknown = only - {i.job_id for i in items}
+    if unknown:
+        raise ValueError(f"not in package {package_id}: {sorted(unknown)}")
+
+    def save():
+        record["items"] = [asdict(i) for i in items]
+        out.write_text(json.dumps(record, indent=2), encoding="utf-8")
+
+    record.setdefault("retries", []).append(
+        {"items": sorted(only), "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    log(f"package {package_id}: retrying {sorted(only)} only")
+    for item in items:
+        if item.job_id not in only:
+            continue
+        keep = {"kind": item.kind, "job_id": item.job_id,
+                "window": item.window, "pieces": item.pieces}
+        item.__dict__.update(asdict(Item(**keep)))     # a clean slate
+        _build_item(item, clips, total, base, llm, log, root, max_revisions)
+        save()
+    return _finish_package(record, items, save, pkg_dir, package_id, out, log)
+
+
+def _finish_package(record, items, save, pkg_dir, package_id, out, log):
     record["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     record["done"] = sum(i.status == "done" for i in items)
     save()

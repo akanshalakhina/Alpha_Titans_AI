@@ -22,6 +22,7 @@ PANEL_COUNT = 12
 MAX_STRIPS = 12
 BATCH = 4
 SPAN = 6.6
+WINDOWED_AFTER = 120.0   # seconds; shorter clips are cheap to decode whole
 
 
 def enabled():
@@ -89,14 +90,64 @@ def _grid(pictures, stamps):
     return Strip(tuple(stamps), stream.getvalue())
 
 
-def scan(path, duration, limit=MAX_STRIPS, timeout=270):
+def _window_strips(path, duration, series, sample_fps, limit, timeout):
+    """Pick strip centres from the motion clip analysis already measured,
+    then decode only those few seconds. A long clip is never decoded twice:
+    eight 6.6 s windows instead of the whole hour."""
+    chunks = min(limit, max(1, math.ceil(duration/240)))
+    strips = []
+    for i in range(chunks):
+        lo = i*duration/chunks
+        hi = (i+1)*duration/chunks
+        first = int(math.ceil(lo*sample_fps))
+        last = min(len(series), int(math.ceil(hi*sample_fps)))
+        if last - first < 2:
+            continue
+        times = [k/sample_fps - lo for k in range(first, last)]
+        budget = limit//chunks + int(i < limit%chunks)
+        for centre in centres(times, series[first:last], hi-lo, budget):
+            start = max(0.0, min(lo + centre - SPAN/2, duration - SPAN))
+            if strips and start <= strips[-1].times[0] + 0.25:
+                continue
+            vf = ("scale=224:126:force_original_aspect_ratio=decrease,"
+                  "pad=224:126:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,"
+                  f"fps={RATE}:start_time=0")
+            result = subprocess.run([
+                os.getenv("AT_FFMPEG") or "ffmpeg", "-nostdin", "-nostats", "-v", "error",
+                "-threads", "3", "-ss", f"{start:.6f}", "-t", f"{SPAN:.6f}",
+                "-i", str(path), "-an", "-vf", vf,
+                "-vcodec", "mjpeg", "-q:v", "4", "-f", "image2pipe", "-"
+            ], capture_output=True, check=True, timeout=timeout)
+            images = [blob + b"\xff\xd9" for blob in result.stdout.split(b"\xff\xd9")
+                      if blob.startswith(b"\xff\xd8")]
+            if len(images) < PANEL_COUNT:
+                continue
+            count = len(images)
+            indices = [round(j*(count-1)/(PANEL_COUNT-1)) for j in range(PANEL_COUNT)]
+            stamps = [round(start + j/RATE, 3) for j in indices]
+            strips.append(_grid([images[j] for j in indices], stamps))
+    return strips, len(series)
+
+
+def scan(path, duration, limit=MAX_STRIPS, timeout=270, motion=None):
     """Measure all decoded frames BEFORE reducing the rate for strip images.
 
     Work in chunks to bound peak memory even on long input. Each chunk gets
     a share of the review budget, with overlap to capture boundary actions.
+
+    With `motion` (the clip analysis series, as `(values, sample_fps)`) a
+    clip longer than `WINDOWED_AFTER` seconds is not decoded again: centres
+    come from that series and only the strip windows are decoded.
     """
     if not math.isfinite(duration) or duration < 2.5 or limit < 1:
         return [], 0
+    if motion and duration > WINDOWED_AFTER:
+        series, sample_fps = motion
+        if (series and sample_fps and sample_fps > 0
+                and len(series) >= 0.5*duration*sample_fps
+                and os.getenv("AT_TEMPORAL_WINDOWED", "on").lower() != "off"):
+            return _window_strips(path, duration, list(series), float(sample_fps),
+                                  limit, timeout)
     chunks = min(limit, max(1, math.ceil(duration/240)))
     strips, measured = [], 0
     for i in range(chunks):
@@ -316,7 +367,11 @@ def analyse(ctx, span, clip, overview, budget):
     """No unobserved action is added if decoding or a model call fails."""
     zeros = (0, 0, 0.0)
     try:
-        strips, measured = ctx.pool.run(scan, clip.path, clip.technical.duration, budget)
+        motion = getattr(clip, "motion", None)
+        series = (motion.ydif_series, motion.sample_fps) \
+            if motion is not None and motion.measured and motion.ydif_series else None
+        strips, measured = ctx.pool.run(scan, clip.path, clip.technical.duration,
+                                        budget, 270, series)
         span.tool("temporal.scan", clip=clip.clip_id, frames=measured, strips=len(strips))
         if not strips:
             return merge(overview, [], measured, 0), zeros

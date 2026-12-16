@@ -109,11 +109,14 @@ def fake(tmp_path, monkeypatch):
         assert cmd[1:4] == ["-m", "agents.runner", "package"]
         fake.env = kw.get("env") or {}
         assert cmd[cmd.index("--shorts") + 1] == str(B.SHORTS)
+        only = cmd[cmd.index("--only") + 1].split(",") if "--only" in cmd else None
+        fake.runs.append(only)
         items = []
         if fake.produce:
             video.write_bytes(b"video")
             thumb.write_bytes(b"jpg")
             short.write_bytes(b"short")
+            s2_ok = not fake.s2_fails or (only and fake.s2_heals)
             items = [{"job_id": "p63-20260716-long", "kind": "long",
                       "status": "done", "verdict": "PASS", "score": 81.0,
                       "video": str(video), "thumbnail": str(thumb)},
@@ -121,13 +124,33 @@ def fake(tmp_path, monkeypatch):
                       "status": "done", "verdict": "PASS", "score": 77.0,
                       "video": str(short)},
                      {"job_id": "p63-20260716-s2", "kind": "short",
-                      "status": "failed", "error": "boom"}]
+                      "status": "done", "verdict": "PASS", "score": 76.0,
+                      "video": str(short)} if s2_ok else
+                     {"job_id": "p63-20260716-s2", "kind": "short",
+                      "status": "failed", "error": "boom"},
+                     {"job_id": "p63-20260716-s3", "kind": "short",
+                      "status": "skipped", "verdict": "HOLD", "video": None,
+                      "error": "Creative hold before rendering: no answer"}]
+        if fake.held:
+            items = [{"job_id": f"p63-20260716-{k}", "kind": kind,
+                      "status": "skipped", "verdict": "HOLD", "score": None,
+                      "video": None,
+                      "error": "Creative hold before rendering: weak opening"}
+                     for k, kind in (("long", "long"), ("s1", "short"))]
+        if only:
+            # a re-run touches only the named items; the rest stay as recorded
+            old = json.loads((build / "package.json").read_text())["items"]
+            fresh = {i["job_id"]: i for i in items}
+            items = [fresh[i["job_id"]] if i["job_id"] in only else i for i in old]
         (build / "package.json").write_text(json.dumps({"items": items}))
 
         class R:
             returncode = 0 if fake.produce else 1
         return R()
     fake.produce = True
+    fake.held = False
+    fake.s2_fails, fake.s2_heals = False, True
+    fake.runs = []
     monkeypatch.setattr(B.subprocess, "run", fake_run)
     monkeypatch.setattr(B, "_refresh_insights", lambda log: None)
 
@@ -144,11 +167,11 @@ def test_a_pass_builds_the_day_and_closes_it_last(fake, capsys):
     assert dest + "p63-20260716-long_thumb.jpg" in fake.bucket
     assert dest + "p63-20260716-s1.mp4" in fake.bucket
     assert dest + "p63-20260716_package.json" in fake.bucket
-    assert not any("-s2" in k for k in fake.bucket), "a failed Short has no file"
+    assert not any("-s3" in k for k in fake.bucket), "a held cut with no draft has no file"
     done = json.loads(fake.bucket[dest + "DONE.json"])
     by = {i["job_id"]: i for i in done["items"]}
     assert by["p63-20260716-long"]["verdict"] == "PASS"
-    assert by["p63-20260716-s2"]["status"] == "failed"
+    assert by["p63-20260716-s3"]["verdict"] == "HOLD"
     uploads = [c[2] for c in fake.calls
                if c[0] == "cp" and not c[1].startswith("gs://")]
     assert uploads[-1].endswith("DONE.json"), "the day was closed early"
@@ -190,3 +213,63 @@ def test_a_failed_music_sync_does_not_stop_the_build(fake, monkeypatch):
     monkeypatch.setattr(B, "_gs", gs)
     assert B.main([]) == 0
     assert f"{ROOT}/finished/2026/07/16/DONE.json" in fake.bucket
+
+
+def test_a_day_held_by_creative_review_is_not_retried(fake, capsys):
+    """Every cut held with no review draft: the same footage would be held
+    again, so the day closes at once with HELD.json and no attempt counts."""
+    fake.produce, fake.held = False, True
+    assert B.main([]) == 0
+    dest = f"{ROOT}/finished/2026/07/16/"
+    held = json.loads(fake.bucket[dest + "HELD.json"])
+    assert held["held"] is True and "creative review" in held["reason"]
+    assert {i["verdict"] for i in held["items"]} == {"HOLD"}
+    assert dest + "FAILED.json" not in fake.bucket
+    assert dest + "DONE.json" not in fake.bucket
+    assert B._attempts() == {}
+    assert B.main(["--pending"]) == 0, "a held day is closed, not retried"
+    runs = [c for c in fake.calls if c[0] == "cp" and c[1].startswith("gs://")
+            and "/clean/" in c[1]]
+    assert len(runs) == 1, "the held day was built only once"
+
+
+def test_a_technical_failure_is_still_retried(fake):
+    fake.produce = False
+    assert B.main([]) == 1
+    assert B._attempts() == {"20260716": 1}
+    assert f"{ROOT}/finished/2026/07/16/HELD.json" not in fake.bucket
+    assert B.main(["--pending"]) == 10, "a technical failure stays waiting"
+
+
+def test_only_the_technically_failed_item_is_retried(fake, capsys):
+    """Mixed outcome: long and s1 delivered, s2 crashed, s3 creatively held.
+    The next pass re-runs s2 alone; nothing delivered or held is rebuilt."""
+    fake.s2_fails = True
+    dest = f"{ROOT}/finished/2026/07/16/"
+    assert B.main([]) == 1
+    assert dest + "p63-20260716-long.mp4" in fake.bucket, "kept what worked"
+    assert dest + "DONE.json" not in fake.bucket, "s2 is still owed"
+    assert B._attempts() == {"20260716": 1}
+    assert B._retries() == {"20260716": ["p63-20260716-s2"]}
+    uploads_before = [c for c in fake.calls if c[0] == "cp" and c[2].endswith("long.mp4")]
+
+    assert B.main([]) == 0
+    assert fake.runs == [None, ["p63-20260716-s2"]], "the retry re-ran s2 only"
+    uploads_after = [c for c in fake.calls if c[0] == "cp" and c[2].endswith("long.mp4")]
+    assert uploads_after == uploads_before, "the delivered long was not rebuilt or resent"
+    assert dest + "p63-20260716-s2.mp4" in fake.bucket
+    done = json.loads(fake.bucket[dest + "DONE.json"])
+    assert {i["job_id"]: i["verdict"] for i in done["items"]}["p63-20260716-s3"] == "HOLD"
+    assert B._attempts() == {} and B._retries() == {}
+
+
+def test_a_failed_item_that_never_heals_closes_the_day_with_what_shipped(fake):
+    fake.s2_fails, fake.s2_heals = True, False
+    dest = f"{ROOT}/finished/2026/07/16/"
+    assert B.main([]) == 1
+    assert B.main([]) == 1
+    done = json.loads(fake.bucket[dest + "DONE.json"])
+    assert done["gave_up_on"] == ["p63-20260716-s2"]
+    assert dest + "FAILED.json" not in fake.bucket
+    assert fake.runs == [None, ["p63-20260716-s2"]]
+    assert B.main(["--pending"]) == 0

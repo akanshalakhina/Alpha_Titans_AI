@@ -146,6 +146,19 @@ def _next_series() -> list[str]:
     return out[:3]
 
 
+# A creatively held cut is a private review copy. No approval reaches it:
+# not an inherited one, not a new one, not one forced by hand.
+HELD = "creative hold - not for posting"
+
+
+def is_held(it: dict) -> bool:
+    if it.get("verdict") == "HOLD":
+        return True
+    reviews = it.get("creative_reviews") or []
+    last = reviews[-1] if reviews else None
+    return isinstance(last, dict) and last.get("decision") == "HOLD"
+
+
 def _entry(it: dict, platform: str, day: dt.date, at: str) -> dict:
     pack = _growth(it)
     escalated = it.get("status") != "done" or it.get("verdict") not in (None, "PASS")
@@ -159,7 +172,8 @@ def _entry(it: dict, platform: str, day: dt.date, at: str) -> dict:
         "caption": _caption(pack, CAPTION_STYLE.get(platform, "youtube")),
         "tags": (pack.get("tags") or []) if platform == "youtube" else [],
         "critic": f"{it.get('verdict')} {it.get('score')}",
-        "status": "needs review" if escalated else "awaiting approval",
+        "status": (HELD if is_held(it) else
+                   "needs review" if escalated else "awaiting approval"),
         "approved_by": None,
     }
 
@@ -206,7 +220,7 @@ def write_plan(record: dict, pkg_dir, *, start: dt.date | None = None) -> Path:
     plan = build_plan(record, start=start)
     for e in plan["entries"]:
         prev = old.get((e["item"], e["platform"]))
-        if prev and prev.get("status") == "approved":
+        if prev and prev.get("status") == "approved" and e["status"] != HELD:
             e["status"], e["approved_by"] = "approved", prev.get("approved_by")
     (pkg / PLAN_JSON).write_text(json.dumps(plan, indent=2), encoding="utf-8")
     (pkg / PLAN_MD).write_text(to_markdown(plan), encoding="utf-8")
@@ -220,6 +234,11 @@ def approve(pkg_dir, item: str, by: str, *, force: bool = False) -> list[dict]:
     hit = [e for e in plan["entries"] if e["item"] == item]
     if not hit:
         raise KeyError(f"no item {item!r} in the plan")
+    if any(e["status"] == HELD for e in hit):
+        # --force does not reach a creative hold: fix the cut and rebuild.
+        raise PermissionError(
+            f"{item} was held by creative review; it cannot be approved, "
+            f"even with --force")
     for e in hit:
         if e["status"] == "needs review" and not force:
             raise PermissionError(

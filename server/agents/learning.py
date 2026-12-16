@@ -664,8 +664,14 @@ class LearningAgent(Agent):
                 plan: EditPlan | None = None,
                 critic: CriticResult | None = None,
                 publishing: Publishing | None = None,
-                revision: int = 0) -> Artifact[Learning]:
+                revision: int = 0,
+                creative_reviews: list[dict] | None = None) -> Artifact[Learning]:
         started = time.time()
+        feedback = creative_feedback(creative_reviews)
+        if feedback:
+            span.tool("learning.creative_feedback", rejections=len(feedback),
+                      held=sum(f.decision == "HOLD" for f in feedback),
+                      reasons=[f.reason[:160] for f in feedback])
 
         # ---- what there is to learn from, read now ------------------------
         history = _history(ctx.store, ctx.job.job_id)
@@ -693,7 +699,8 @@ class LearningAgent(Agent):
         inputs_hash = self.hash_inputs(
             ctx.job.job_id, history.model_dump(), evidence_key, approved, approver,
             [i.model_dump() for i in inputs],
-            [t.model_dump() for t in configurable], THRESHOLDS)
+            [t.model_dump() for t in configurable], THRESHOLDS,
+            [f.model_dump() for f in feedback])
         cached = ctx.store.get_by_inputs(ctx.job.job_id, "Learning",
                                          inputs_hash, Learning)
         # Never silently return a superseded report after a link is changed or removed.
@@ -746,6 +753,7 @@ class LearningAgent(Agent):
             performance_status=performance.status if performance else None,
             history=history, gates=gates, inputs=inputs,
             configurable=configurable,
+            creative_feedback=feedback,
             next_steps=(["Approved evidence is available to the next edit."] if passed_all
                         else ["Review the proposed pacing comparison before approval."]
                         if finding and all(g.state == "passed" for g in gates[:-1])
@@ -895,6 +903,33 @@ _EDIT_HINTS = {
     "variety": "Alternate a useful detail and wider context, not duplicate angles.",
     "model_visible": "Keep the part and joint in frame after hands move away.",
 }
+
+
+def creative_feedback(reviews) -> list:
+    """The Creative Director's rejections of this job's cuts, validated.
+
+    Rows that do not parse are dropped, never guessed at.
+    """
+    from .artifacts import CreativeFeedback
+    out = []
+    for row in reviews or []:
+        if not isinstance(row, dict) or row.get("decision") not in ("REWRITE", "HOLD"):
+            continue
+        reason = " ".join(str(row.get("reason") or "").split())[:600]
+        if not reason:
+            continue
+        score = row.get("score")
+        try:
+            out.append(CreativeFeedback(
+                decision=row["decision"], reason=reason,
+                score=float(score) if type(score) in (int, float) else None,
+                round=row.get("round") if type(row.get("round")) is int else None,
+                attempt=row.get("attempt") if type(row.get("attempt")) is int else None,
+                issues=[str(i)[:60] for i in row.get("issues") or [] if isinstance(i, str)][:12],
+                review_draft_rendered=bool(row.get("review_only_plan"))))
+        except ValueError:
+            continue
+    return out
 
 
 def _edit_evidence(store, exclude, orientation):

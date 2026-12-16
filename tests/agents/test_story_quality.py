@@ -428,8 +428,8 @@ def test_creative_review_pictures_both_actual_panels(monkeypatch):
 
 
 @pytest.mark.parametrize('case,route,rounds', [
-    ('good','render',1), ('fixed','render',2), ('weak','hold',2),
-    ('unchanged','hold',2), ('unavailable','hold',1), ('previous','previous',2)])
+    ('good','render',1), ('fixed','render',2), ('weak','review',2),
+    ('unchanged','review',2), ('unavailable','hold',1), ('previous','previous',2)])
 def test_pre_render_routing_is_bounded(monkeypatch, case, route, rounds):
     from agents import creative_hook as director, graph
     monkeypatch.setenv('AT_CREATIVE_REVIEW','on')
@@ -460,7 +460,13 @@ def test_pre_render_routing_is_bounded(monkeypatch, case, route, rounds):
         state['history'] = [{'edit_plan_id':'previous-plan'}]
     out = graph.node_editing_director(state)
     assert len(asks) == rounds
-    assert graph.route_after_edit({**state, **out}) == route
+    # A held cut with a valid scored draft is rendered for private review
+    # only; with no valid draft it goes straight to manual review.
+    want = 'render' if route == 'review' else route
+    assert graph.route_after_edit({**state, **out}) == want
+    assert bool(out.get('creative_hold')) == (route == 'review')
+    if route == 'review':
+        assert graph.route_after_critic({**state, **out, 'verdict': 'PASS'}) == 'escalate'
     if rounds == 2:
         assert asks[1].constraints['replace_windows'][0]['start'] == first.segments[1].start
         assert 'suspense' in asks[1].constraints['edit_feedback']
@@ -1081,3 +1087,63 @@ def test_competition_accepts_only_anchored_nonoverlapping_cold_open():
     assert director._pivot_choice(idea, options, {}, "", allow_teaser=True)
     options[3] = (seg(3, "a.mov", 11, 2), True)
     assert not director._pivot_choice(idea, options, {}, "", allow_teaser=True)
+
+
+def test_thresholds_are_unchanged():
+    from agents.creative_hook import REVIEW_MINIMUM
+    from agents.critic import DEFAULT_PASS_THRESHOLD
+    assert REVIEW_MINIMUM == 75
+    assert DEFAULT_PASS_THRESHOLD == 80
+
+
+def test_a_hold_without_a_valid_draft_goes_to_manual_review_and_learning():
+    from agents import graph
+    held = {"creative_reviews": [{"decision": "HOLD", "reason": "No setup"}]}
+    assert graph.route_after_edit(held) == "hold"
+    g = graph._wire(graph.StateGraph(graph.GraphState))
+    branches = g.branches["editing_director"]
+    ends = next(iter(branches.values())).ends
+    assert ends["hold"] == "learning", "a hold is still recorded by Learning"
+
+
+def test_a_rendered_review_draft_is_escalated_never_passed(tmp_path):
+    from agents import graph
+    state = {"job_id": "audit", "creative_hold": "Weak opening", "history": [],
+             "verdict": "PASS", "error": None}
+    assert graph.route_after_critic(state) == "escalate"
+    out = graph.node_escalate(state)
+    assert out["status"] == "escalated" and out["verdict"] == "ESCALATE"
+    assert "Weak opening" in out["error"] and "private review" in out["error"]
+
+
+def test_a_held_review_draft_is_delivered_for_review_only(tmp_path, monkeypatch):
+    """The best valid draft is rendered and delivered, but stays HOLD and
+    unapproved whatever the critic scored it: no sheet, no growth pack."""
+    from agents import package, runner
+    monkeypatch.setattr(runner, "make_job", lambda *a, **kw: Mock())
+    monkeypatch.setattr(runner, "save_settings", lambda job: None)
+    monkeypatch.setattr(runner, "job_paths", lambda j, *a: (tmp_path, tmp_path))
+    monkeypatch.setattr(runner, "run_job", lambda *a, **kw: {
+        "creative_reviews": [{"decision": "HOLD", "score": 70.0,
+                              "review_only_plan": "plan-2"}],
+        "creative_hold": "Weak opening", "status": "escalated",
+        "history": [{"attempt": 1, "verdict": "PASS", "score": 84.0}]})
+
+    def packaged(item, *a, **kw):
+        item.video, item.thumbnail = "draft.mp4", "draft.jpg"
+        item.verdict, item.score = "PASS", 84.0        # what the critic said
+        item.status, item.error = "skipped", "Creative approval missing or below threshold"
+    monkeypatch.setattr(package, "_package_item", packaged)
+    item = package.Item(kind="long", job_id="creative-review-long")
+    package._run_item(item, Mock(), Mock(), lambda _: None, tmp_path, 1)
+    assert item.video == "draft.mp4"
+    assert item.status == "skipped" and item.verdict == "HOLD"
+    assert "not approved" in item.error and "Weak opening" in item.error
+    assert item.sheet is None and item.growth is None
+
+
+def test_release_gate_never_approves_a_held_cut():
+    from agents import package
+    item = package.Item(kind="long", job_id="x", verdict="PASS", score=90.0,
+                        creative_reviews=[{"decision": "HOLD", "score": 90.0}])
+    assert package._release_issue(item) == "Creative approval missing or below threshold"

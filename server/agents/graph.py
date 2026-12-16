@@ -153,7 +153,12 @@ class GraphState(TypedDict, total=False):
     learning_failed: str | None
     edit_plan_id: str
     creative_reviews: list[dict]
+    # Set when the Creative Director held the cut but a valid review draft
+    # exists: that draft is rendered once for PRIVATE review, the critic
+    # never loops on it and the job always ends escalated (needs review).
+    creative_hold: str | None
     render_id: str
+    render_plan_id: str | None       # the EditPlan the current render was cut from
     visual_review_id: str | None
     visual_review_failed: str | None
     critic_id: str
@@ -1043,14 +1048,41 @@ def node_editing_director(state: GraphState) -> dict:
                    error="Creative hold before rendering: " + reviews[-1]["reason"])
         # An earlier reviewed render, if any, still owns its own plan.
         if state.get("history"):
-            out["edit_plan_id"] = state["history"][-1]["edit_plan_id"]
+            last = state["history"][-1]
+            out["edit_plan_id"] = last["edit_plan_id"]
+            # The critic counted a revision for a re-cut that was held and
+            # never rendered: a creative hold does not use up a revision.
+            if type(last.get("attempt")) is int:
+                out["attempt"] = last["attempt"]
+                out["revision_count"] = max(0, len(state["history"]) - 1)
+            out["render_plan_id"] = last["edit_plan_id"]
         else:
             best = creative.best_review_draft(reviews)
             if best:
                 out["edit_plan_id"] = best["plan_id"]
                 reviews[-1]["review_only_plan"] = best["plan_id"]
                 reviews[-1]["review_only_score"] = best["score"]
+                out["creative_hold"] = reviews[-1]["reason"]
+                rt.log.append(f"creative hold: rendering the best valid draft "
+                              f"(review score {best['score']}) for private review only")
     return out
+
+
+def _pinned(rt, job_id: str, kind: str, model, want: str | None):
+    """The exact revision the graph selected, never "whatever is newest".
+
+    A creative hold can select an earlier draft than the latest EditPlan, and
+    an escalation can select an earlier render. With an id in state, only that
+    revision is acceptable: a missing one is a technical error, not a reason
+    to fall back to another revision. Without an id (a checkpoint from before
+    the id existed) the newest revision is the only answer there is.
+    """
+    if want:
+        for art in rt.store.all_revisions(job_id, kind, model):
+            if art.artifact_id == want:
+                return art
+        raise RuntimeError(f"selected {kind} {want} is missing from the store")
+    return rt.store.get(job_id, kind, model)
 
 
 async def node_render(state: GraphState) -> dict:
@@ -1071,7 +1103,7 @@ async def node_render(state: GraphState) -> dict:
     attempt = state.get("attempt", 1)
     policy = POLICIES.get("render", NodePolicy())
 
-    plan_art = rt.store.get(job_id, "EditPlan", EditPlan)
+    plan_art = _pinned(rt, job_id, "EditPlan", EditPlan, state.get("edit_plan_id"))
     if plan_art is None:                              # pragma: no cover
         raise RuntimeError("EditPlan artifact missing")
 
@@ -1107,7 +1139,7 @@ async def node_render(state: GraphState) -> dict:
         upstream.append(animation_art.artifact_id)
     art = await _run_node_async("render", RenderingAgent.id, job_id, attempt,
                                 upstream, body)
-    return {"render_id": art.artifact_id}
+    return {"render_id": art.artifact_id, "render_plan_id": plan_art.artifact_id}
 
 
 def node_visual_review(state: GraphState) -> dict:
@@ -1120,8 +1152,12 @@ def node_visual_review(state: GraphState) -> dict:
     job_id = state["job_id"]
     rt = runtime_for(job_id)
     attempt = state.get("attempt", 1)
-    render_art = rt.store.get(job_id, "RenderResult", RenderResult)
-    plan_art = rt.store.get(job_id, "EditPlan", EditPlan)
+    try:
+        render_art = _pinned(rt, job_id, "RenderResult", RenderResult,
+                             state.get("render_id"))
+        plan_art = _pinned(rt, job_id, "EditPlan", EditPlan, state.get("edit_plan_id"))
+    except RuntimeError as exc:
+        return {"visual_review_id": None, "visual_review_failed": str(exc)[:200]}
     if render_art is None or plan_art is None:          # pragma: no cover
         return {"visual_review_id": None,
                 "visual_review_failed": "no render to review"}
@@ -1155,11 +1191,15 @@ def node_critic(state: GraphState) -> dict:
     agent = CriticAgent()
     attempt = state.get("attempt", 1)
 
-    render_art = rt.store.get(job_id, "RenderResult", RenderResult)
-    plan_art = rt.store.get(job_id, "EditPlan", EditPlan)
+    render_art = _pinned(rt, job_id, "RenderResult", RenderResult, state.get("render_id"))
+    plan_art = _pinned(rt, job_id, "EditPlan", EditPlan, state.get("edit_plan_id"))
     clip_art = rt.store.get(job_id, "ClipAnalysis", ClipAnalysisSet)
     if not (render_art and plan_art and clip_art):    # pragma: no cover
         raise RuntimeError("critic is missing an upstream artifact")
+    cut_from = state.get("render_plan_id")
+    if cut_from and cut_from != plan_art.artifact_id:
+        raise RuntimeError(f"render {render_art.artifact_id} was cut from "
+                           f"{cut_from}, not the selected plan {plan_art.artifact_id}")
 
     previous = None
     prior = rt.store.all_revisions(job_id, "CriticResult", CriticResult)
@@ -1218,6 +1258,13 @@ def node_critic(state: GraphState) -> dict:
         "render_id": render_art.artifact_id,
         "critic_id": art.artifact_id,
     })
+    if state.get("creative_hold"):
+        # A review-only render of a held cut. The critic's result is kept
+        # for the reviewer, but it neither approves the cut nor starts a
+        # revision: no request, no revision or attempt counted.
+        history[-1]["creative_hold"] = True
+        return {"critic_id": art.artifact_id, "verdict": "ESCALATE",
+                "history": history, "revision_request": None}
 
     # Each attempt renders over the same file. Keep a copy of the best one so
     # far, so an escalation can ship it rather than a worse last attempt.
@@ -1304,6 +1351,10 @@ def node_escalate(state: GraphState) -> dict:
     out = {"status": "escalated",
            "error": state.get("error")
                     or "maximum revisions reached without a passing render"}
+    if state.get("creative_hold"):
+        out.update(verdict="ESCALATE", error=(
+            "Creative hold before rendering: " + state["creative_hold"]
+            + " (best valid draft rendered for private review only)"))
     history = list(state.get("history") or [])
     best = _best_attempt(history)
     if best is None or best is history[-1]:
@@ -1469,7 +1520,9 @@ def node_publishing(state: GraphState) -> dict:
             rt.context(), span, render=render_art.payload,
             thumbnail=thumb_art.payload if thumb_art else None,
             title=title_art.payload if title_art else None,
-            verdict=state.get("verdict"), revision=rev)
+            # a creatively held cut is never "ready", whatever the critic said
+            verdict=("ESCALATE" if state.get("creative_hold") else state.get("verdict")),
+            revision=rev)
 
     try:
         art = _run_node("publishing", PublishingAgent.id, job_id,
@@ -1576,7 +1629,8 @@ def node_learning(state: GraphState) -> dict:
             plan=plan_art.payload if plan_art else None,
             critic=critic_art.payload if critic_art else None,
             publishing=pub_art.payload if pub_art else None,
-            revision=rev)
+            revision=rev,
+            creative_reviews=state.get("creative_reviews") or [])
 
     try:
         art = _run_node("learning", LearningAgent.id, job_id,
@@ -1595,11 +1649,18 @@ def node_learning(state: GraphState) -> dict:
 def route_after_edit(state: GraphState) -> Literal["render", "hold", "previous"]:
     reviews = state.get("creative_reviews") or []
     if reviews and reviews[-1]["decision"] == "HOLD":
-        return "previous" if state.get("history") else "hold"
+        if state.get("history"):
+            return "previous"
+        # A held cut with a valid draft is still rendered, for review only.
+        # With no valid draft there is nothing honest to render.
+        return "render" if reviews[-1].get("review_only_plan") else "hold"
     return "render"
 
 
 def route_after_critic(state: GraphState) -> Literal["revise", "escalate", "finish"]:
+    if state.get("creative_hold"):
+        # Creatively rejected: never re-cut automatically, never finish as PASS.
+        return "escalate"
     verdict = state.get("verdict", "PASS")
     if verdict == "REVISE" and state.get("revision_request"):
         return "revise"
@@ -1659,7 +1720,7 @@ def _wire(g: "StateGraph") -> "StateGraph":
     g.add_edge("transition", "caption")
     g.add_edge("caption", "editing_director")
     g.add_conditional_edges("editing_director", route_after_edit, {
-        "render": "render", "hold": END, "previous": "escalate"})
+        "render": "render", "hold": "learning", "previous": "escalate"})
     # the Quality team: a vision model looks at the cut, then the critic
     # judges with what it saw - both inside the cycle, after every render
     g.add_edge("render", "visual_review")

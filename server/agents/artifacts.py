@@ -2722,6 +2722,24 @@ class ConfigTarget(BaseModel):
     current: str
 
 
+class CreativeFeedback(BaseModel):
+    """One Creative Director rejection of a cut, kept as editorial feedback.
+
+    Internal QA only: it records why a storyboard was rewritten or held so
+    the next edit can learn from it. It is never viewer data and never
+    changes a threshold or approves anything.
+    """
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    decision: Literal["REWRITE", "HOLD"]
+    reason: str = Field(max_length=600)
+    score: float | None = Field(default=None, ge=0, le=100)
+    round: int | None = None
+    attempt: int | None = None
+    issues: list[str] = Field(default_factory=list)
+    review_draft_rendered: bool = False
+
+
 class Learning(BaseModel):
     """What the system has learned from how its videos performed - which,
     until there is performance data, is nothing.
@@ -2753,6 +2771,8 @@ class Learning(BaseModel):
     inputs: list[LearningInput] = Field(default_factory=list)
     # what a proposal could ever name, measured - never model output
     configurable: list[ConfigTarget] = Field(default_factory=list)
+    # every creative rejection of this job's cuts, recorded for the next edit
+    creative_feedback: list[CreativeFeedback] = Field(default_factory=list)
     next_steps: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
 
