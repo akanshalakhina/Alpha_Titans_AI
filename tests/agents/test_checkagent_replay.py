@@ -76,6 +76,9 @@ def production_env(monkeypatch):
     monkeypatch.setenv("AT_MAX_CUT", "0")
     monkeypatch.setenv("AT_VISUAL_HOOK", "off")  # tape predates the image pair
     monkeypatch.setenv("AT_MUSIC_LIBRARY", "off")
+    # The tape predates checking every draft of a story job (20 Dec):
+    # with it on, the second draft asks for a shot check it never recorded.
+    monkeypatch.setenv("AT_INSPECT_ALL", "off")
 
 
 def _job(root: Path, lively_clip, calm_clip, job_id: str):

@@ -222,6 +222,12 @@ def rejected_windows(constraints: dict) -> list[tuple[str, float, float]]:
     return out
 
 
+def _inspect_all_on() -> bool:
+    """Whether every draft of a story job gets the shot check (default on)."""
+    return os.environ.get("AT_INSPECT_ALL", "on").strip().lower() not in (
+        "0", "off", "no", "false")
+
+
 class EditingDirectorAgent(Agent):
     id = "editing_director"
     produces = "EditPlan"
@@ -253,7 +259,7 @@ class EditingDirectorAgent(Agent):
         screened_long = bool(story_first and shot_check.enabled()
                              and ctx.llm.available() and story and story.beats)
         inputs_hash = self.hash_inputs(
-            "director-v6-evidence-bounds", shot_check.RECHECK_VERSION, os.getenv("AT_SMALL_SUBJECT_RECHECK"), style, os.getenv("AT_DETAIL_CAMERA"), os.getenv("AT_ZOOM"),
+            "director-v6-evidence-bounds", shot_check.RECHECK_VERSION, os.getenv("AT_SMALL_SUBJECT_RECHECK"), _inspect_all_on(), style, os.getenv("AT_DETAIL_CAMERA"), os.getenv("AT_ZOOM"),
             ctx.job.settings.transition_duration, os.getenv("AT_BLOCK_LIMIT"),
             creative_hook.VERSION, creative_hook.enabled(), story_first, ctx.job.settings.framing, ctx.job.settings.captions,
             # a finding approved since the last plan is a different input
@@ -444,7 +450,11 @@ class EditingDirectorAgent(Agent):
         segments, placed, unplaced = self._apply_captions(
             segments, caption, strict=bool(story and story.beats))
         before_check = list(segments)
-        screen_rules = {**constraints, "inspect_all": story_first or bool(story and story.beats)}
+        # Every draft of a story or long-form job is checked on its real frames.
+        # AT_INSPECT_ALL=off restores the earlier rule (only shots tied to a
+        # story beat), which the CheckAgent replay tape was recorded under.
+        screen_rules = {**constraints, "inspect_all": _inspect_all_on() and (
+            story_first or bool(story and story.beats))}
         segments = self._renumber(shot_check.review_selection(
             ctx, span, clip_set, segments, screen_rules))
         preflight_issue = None
