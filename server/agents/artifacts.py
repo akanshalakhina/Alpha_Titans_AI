@@ -314,6 +314,8 @@ class ClipMotion(BaseModel):
     freeze_runs: list[tuple[float, float]] = Field(default_factory=list)
     freeze_share: float = 0.0
     ydif_series: list[float] = Field(default_factory=list)
+    # Central edge coverage (%) per motion sample. Empty for legacy scans.
+    center_edges: list[int] = Field(default_factory=list)
     measured: bool = True          # False when signalstats failed
 
 
@@ -1673,6 +1675,17 @@ class VisualHook(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
     setup: HookPanel
     reveal: HookPanel
+    # Determined from the exact lead-ins after idea selection. Do not
+    # reuse a body shot crop: its lead-in is a different window in time.
+    setup_crop: tuple[int, int, int, int] | None = None
+    reveal_crop: tuple[int, int, int, int] | None = None
+
+    @field_validator("setup_crop", "reveal_crop")
+    @classmethod
+    def _even_crop(cls, crop):
+        if crop and (min(crop[:2]) < 2 or any(v < 0 or v % 2 for v in crop)):
+            raise ValueError("Invalid opening panel crop")
+        return crop
 
     @model_validator(mode="after")
     def distinct(self):
@@ -1697,6 +1710,8 @@ class EditPlan(BaseModel):
     opening_rationale: str = ""
     rejected: list[dict] = Field(default_factory=list)
     budget_method: str = "sqrt-weighted"
+    # An unrenderable selection may still be recorded for manual diagnosis.
+    preflight_issue: str | None = None
     constraints_applied: list[str] = Field(default_factory=list)
 
     # The join sequence the Transition agent chose, carried on the plan so it

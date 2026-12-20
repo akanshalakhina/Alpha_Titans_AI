@@ -133,6 +133,7 @@ def manifest_to_clip_set(manifest: dict, src_dir: str,
                          for a, b in (c.get("freeze_runs") or [])],
             freeze_share=float(c.get("freeze_share") or 0.0),
             ydif_series=[float(v) for v in (c.get("ydif") or [])],
+            center_edges=c.get("center_edges") or [],
             measured=measured,
         )
         clips.append(ClipAnalysis(

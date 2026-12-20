@@ -73,6 +73,15 @@ def test_a_missing_file_has_no_key(dirs):
 
 # ------------------------------------------------------- store/restore
 
+def test_optional_central_detail_survives_measurement_reuse(dirs):
+    src, build, cache = dirs
+    row = _manifest(**FULL, center_edges=[0, 3, 8])
+    MC.store(cache, src, build, row)
+    fresh = _manifest()
+    MC.restore(cache, src, build, fresh)
+    assert fresh["clips"][0]["center_edges"] == [0, 3, 8]
+
+
 def test_a_measured_clip_comes_back_whole(dirs):
     src, build, cache = dirs
     assert MC.store(cache, src, build, _manifest(**FULL)) == ["a.mp4"]

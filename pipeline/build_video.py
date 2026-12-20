@@ -354,12 +354,23 @@ def stage_probe(args):
 
 # ----------------------------------------------------------------- measure
 
+# Count strong edges in the central work area, not props at the edge of the
+# table. Run AFTER signalstats: YDIF still measures the original whole frame.
+# On the Sobel image blackframe.pblack is the percentage below the gradient
+# threshold. The complement is a detail proxy, not a model/hand detector.
+CENTER_EDGE_FILTER = ("format=yuv420p,crop=iw*0.80:ih*0.68,"
+                      "sobel=planes=1,blackframe=amount=0:threshold=88")
+
+
 def parse_meta(path, key):
     vals, idx = {}, None
     if not os.path.exists(path):
         return vals
+    prefix = "lavfi." + key + "="
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
+            if not line.startswith(("frame:", prefix)):
+                continue
             mm = re.match(r"frame:(\d+)\s", line)
             if mm:
                 idx = int(mm.group(1))
@@ -407,9 +418,9 @@ def measure_once(src, rate, stats, duration):
     the combined run failed, in which case the caller measures the old way.
     """
     graph = ("[0:v]split=2[m][f];"
-             "[m]scale=160:-2,fps=%g,signalstats,metadata=print:file=%s[mo];"
+             "[m]scale=160:-2,fps=%g,signalstats,%s,metadata=print:file=%s[mo];"
              "[f]scale=320:-2,fps=6,freezedetect=n=-38dB:d=0.4[fo]"
-             % (rate, esc_path(stats)))
+             % (rate, CENTER_EDGE_FILTER, esc_path(stats)))
     rc, o = sh(["ffmpeg", "-nostdin", "-v", "info", "-i", src,
                 "-filter_complex", graph,
                 "-map", "[mo]", "-f", "null", "-",
@@ -457,6 +468,11 @@ def stage_measure(args):
             runs = freeze_runs(src, c["duration"])
         series = parse_meta(stats, "signalstats.YDIF")
         vals = [series[i] for i in sorted(series)]
+        # Old measurements and the fallback path have only motion. Do not
+        # misalign a partial series with timestamps or turn missing into zero.
+        dark = parse_meta(stats, "blackframe.pblack")
+        if dark and dark.keys() == series.keys():
+            c["center_edges"] = [100 - int(dark[i]) for i in sorted(series)]
         frozen = sum(b - a for a, b in runs)
 
         c["sample_fps"] = rate

@@ -255,6 +255,9 @@ def request_track(prompt: str, token: str, project: str,
     for img in images or []:
         parts.append({"type": "image", "mime_type": "image/jpeg",
                       "data": base64.b64encode(img).decode()})
+    if http is urllib.request.urlopen:
+        from .spend_guard import check
+        check(URL.format(project=project, location=location), "Lyria music")
     body = json.dumps({"model": model, "input": parts}).encode()
     req = urllib.request.Request(
         URL.format(project=project, location=location), data=body,

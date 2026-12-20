@@ -58,7 +58,7 @@ from .tools.pipeline_bridge import SERVER_DIR  # noqa: F401  (sys.path)
 from .trace import TraceSpan
 
 import vision as _legacy_vision    # existing module, UNMODIFIED
-from .tools.llm_tools import prefer_for
+from .tools.llm_tools import answer_identity, prefer_for
 
 # Frames are the cost driver, so the cap is explicit and configurable. The env
 # name is the one the legacy vision layer already documents.
@@ -142,9 +142,11 @@ def _max_clips() -> int:
 
 
 def _num(raw, lo: float, hi: float, fallback: float = 0.0) -> float:
+    if isinstance(raw, bool):
+        return fallback
     try:
         v = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
     if not math.isfinite(v):
         return fallback
@@ -209,8 +211,10 @@ class VisionAgent(Agent):
             [(c.clip_id, c.technical.duration, c.motion.mean_ydif)
              for c in clip_set.clips],
             domain, describe.get("provider"), describe.get("model"),
-            _frames_per_clip(), "vision-prompt-v1", temporal.VERSION, follow,
+            _frames_per_clip(), "vision-prompt-v2-validated-evidence", temporal.VERSION, follow,
+            temporal.strip_settings(),
             [(c.clip_id, c.technical.display, c.technical.fps) for c in clip_set.clips],
+            answer_identity("vision"),
         )
 
         # Existing cache convention: same footage, same domain, same model and
@@ -293,8 +297,8 @@ class VisionAgent(Agent):
 
         if follow:
             # Bound requests for an entire production, not just individual clips.
-            budget = max(1, min(temporal.MAX_STRIPS, 24 // len(analysed)))
-            deadline = started + 740
+            budget = temporal.strip_budget(len(analysed))
+            deadline = started + temporal.strip_settings()[2]
             for previous in analysed:
                 clip = clip_set.by_id(previous.clip_id)
                 if time.time() >= deadline:
@@ -390,19 +394,29 @@ class VisionAgent(Agent):
         dur = clip.technical.duration
 
         moments = []
-        for m in (raw.get("interesting_moments") or [])[:6]:
-            if not isinstance(m, dict):
+        rows = raw.get("interesting_moments")
+        seen = set()
+        for m in rows if isinstance(rows, list) else []:
+            if not isinstance(m, dict) or not isinstance(m.get("what"), str):
                 continue
-            at = _num(m.get("at"), 0.0, dur, -1.0)
-            if at < 0:
-                continue                       # unparseable, drop it
-            moments.append(InterestingMoment(at=round(at, 2),
-                                             what=str(m.get("what") or "")[:120]))
+            # Do not turn an invented offset into a real opening or ending.
+            at = _num(m.get("at"), -1.0, math.inf, -1.0)
+            what = " ".join(m["what"].split())[:120]
+            if not what or not 0 <= at < dur:
+                continue
+            if round(at, 2) < dur:
+                at = round(at, 2)
+            key = (at, what.casefold())
+            if key in seen:
+                continue
+            seen.add(key)
+            moments.append(InterestingMoment(at=at, what=what))
+            if len(moments) == 6:
+                break
 
-        # the ONLY way the model can point at a time range: an index we offered
         chosen = raw.get("chosen_window")
         valid = {w.index for w in cw}
-        if not isinstance(chosen, (int, float)) or int(chosen) not in valid:
+        if type(chosen) not in (int, float) or chosen not in valid:
             chosen = None
         else:
             chosen = int(chosen)
@@ -454,18 +468,22 @@ class VisionAgent(Agent):
                      "duplicates": [], "story": ""}, cost)
 
         # every id clamped to one we actually analysed
-        order = [n for n in (raw.get("order") or []) if n in known]
-        if len(order) != len(known):
-            order = []                         # a partial order is not an order
+        order = raw.get("order")
+        if (not isinstance(order, list) or len(order) != len(known)
+                or not all(isinstance(n, str) for n in order) or set(order) != known):
+            order = []  # even a full-length answer can repeat one clip and omit another
         hook = raw.get("hook")
+        if not isinstance(hook, str) or hook not in known:
+            hook = None
         dups = []
-        for pair in (raw.get("duplicates") or [])[:8]:
-            if (isinstance(pair, (list, tuple)) and len(pair) >= 2
-                    and pair[0] in known and pair[1] in known
+        pairs = raw.get("duplicates")
+        for pair in pairs[:8] if isinstance(pairs, list) else []:
+            if (isinstance(pair, (list, tuple)) and len(pair) == 2
+                    and all(isinstance(n, str) and n in known for n in pair)
                     and pair[0] != pair[1]):
                 dups.append((pair[0], pair[1]))
         return ({"ordering_signal": order,
-                 "hook_clip": hook if hook in known else None,
+                 "hook_clip": hook,
                  "duplicates": dups,
                  "story": str(raw.get("story") or "")[:300]}, cost)
 

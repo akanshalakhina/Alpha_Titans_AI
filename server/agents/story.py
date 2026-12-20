@@ -61,16 +61,17 @@ from . import playbook as PB
 from .base import Agent, AgentContext
 from .tools.untrusted import screen_problem
 from .trace import TraceSpan
-from .tools.llm_tools import prefer_for
+from .tools.llm_tools import answer_identity, prefer_for
+from .tools import build_state as BS
 
-PROMPT_VERSION = "story-prompt-v4-action-sequence"
+PROMPT_VERSION = "story-prompt-v6-action-timing"
 MAX_BEATS = 10
 MAX_LIST = 8
 
 ROLES = ("hook", "setup", "develop", "turn", "payoff", "ending")
 SUPPORTS = ("vision", "research", "both", "none")
 
-PROMPT = """You are the story editor for a short video.
+PROMPT = """You are the story editor for a video.
 
 The strategy below already decided WHAT this video is about. Your job is the
 shape it takes: what opens it, what sets it up, what builds, what pays off,
@@ -174,6 +175,20 @@ def _one_of(raw, allowed: tuple, fallback: str) -> str:
     return v if v in allowed else fallback
 
 
+def beat_limit(clip_set, vision):
+    """Room for long builds, not a quota. Never invent extra actions."""
+    from .tools.select_tools import long_form
+    if not vision or not long_form(clip_set.canvas, clip_set.target_seconds):
+        return MAX_BEATS
+    # Vision exposes at most twelve numbered observations per source. Extra
+    # beats need actual references, not a longer list of generic clip names.
+    usable = {c.clip_id for c in clip_set.usable_clips}
+    observed = sum(min(12, len(c.interesting_moments)) for c in vision.analysed_clips
+                   if c.clip_id in usable)
+    wanted = math.ceil(clip_set.target_seconds / 4)
+    return max(MAX_BEATS, min(40, observed, wanted))
+
+
 class StoryAgent(Agent):
     id = "story"
     produces = "Story"
@@ -214,6 +229,7 @@ class StoryAgent(Agent):
             self._strategy_digest(strategy),
             self._vision_digest(vision),
             self._research_digest(research), edit_notes,
+            answer_identity("story"),
         )
         cached = ctx.store.get_by_inputs(ctx.job.job_id, "Story",
                                          inputs_hash, Story)
@@ -235,7 +251,9 @@ class StoryAgent(Agent):
         span.tool("llm.complete_json", purpose="story",
                   strategy=s_ok, vision=v_ok, research=r_ok,
                   prompt_chars=len(prompt))
-        raw, reply = ctx.llm.complete_json(prompt, max_tokens=3000, prefer=prefer_for("story"))
+        limit = beat_limit(clip_set, vision)
+        raw, reply = ctx.llm.complete_json(
+            prompt, max_tokens=3000 + 100 * (limit - MAX_BEATS), prefer=prefer_for("story"))
         cost = Cost(tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
                     usd=reply.usd, wall_s=round(time.time() - started, 2))
         span.llm(reply.tokens_in, reply.tokens_out, reply.usd)
@@ -249,7 +267,7 @@ class StoryAgent(Agent):
                 why="the model reply was unusable", cost=cost)
 
         payload, notes = self._validate(raw, domain, vision, research, names,
-                                        s_ok, v_ok, r_ok, ldesc)
+                                        s_ok, v_ok, r_ok, ldesc, limit=limit)
         for note in notes:
             span.note(note)
 
@@ -277,8 +295,15 @@ class StoryAgent(Agent):
         does not understand and citing ids that were never real.
         """
         vertical = clip_set.orientation == "vertical"
+        scope = ""
+        if not vertical and (clip_set.target_seconds or 0) >= 60:
+            limit = beat_limit(clip_set, vision)
+            scope = (f"\nLong build, {clip_set.target_seconds:g}s requested. Cover every "
+                     f"distinct supported step in order, up to {limit} beats. Use a numbered "
+                     "moment_ref for each additional step. Prefer fewer beats if needed; "
+                     "never stretch the story by repeating actions.\n")
         return PROMPT.format(
-            strategy=self._strategy_section(strategy)
+            strategy=self._strategy_section(strategy) + scope
             + ("\nShort: focus on one transformation. Go straight from the "
                "puzzle to assembly and the visible result.\n" if vertical else
                "\nLandscape: follow the assembly in order. Make every step "
@@ -351,7 +376,7 @@ class StoryAgent(Agent):
                 lines.append(f"     action:   {', '.join(c.actions)}")
             if c.interesting_moments:
                 lines.append("     moments (reference these BY INDEX):")
-                lines += ["       [%d] %s" % (i, m.what)
+                lines += ["       [%d] %s" % (i, BS.moment_timing(m))
                           for i, m in enumerate(c.interesting_moments[:12])]
             else:
                 lines.append("     moments:  none measured - use null")
@@ -384,8 +409,8 @@ class StoryAgent(Agent):
     def _validate(self, raw: dict, domain: str,
                   vision: VisionAnalysis | None,
                   research: ResearchReport | None, names: list[str],
-                  s_ok: bool, v_ok: bool, r_ok: bool, ldesc: dict
-                  ) -> tuple[Story, list[str]]:
+                  s_ok: bool, v_ok: bool, r_ok: bool, ldesc: dict,
+                  *, limit=MAX_BEATS) -> tuple[Story, list[str]]:
         """Everything the model returned is untrusted input."""
         known_urls = {e.url for e in research.evidence} if research else set()
         analysed = ({c.clip_id: c for c in vision.analysed_clips}
@@ -393,7 +418,7 @@ class StoryAgent(Agent):
         valid = set(names)
 
         beats, notes = self._beats(raw.get("beats"), known_urls, analysed,
-                                   valid)
+                                   valid, limit=limit)
 
         beats = self._distinct_moments(beats, notes)
         research_basis = sorted({u for b in beats for u in b.evidence_urls})
@@ -441,7 +466,7 @@ class StoryAgent(Agent):
             strategy_available=s_ok, vision_available=v_ok,
             research_available=r_ok,
             research_basis=research_basis[:MAX_LIST],
-            vision_basis=vision_basis[:MAX_BEATS],
+            vision_basis=vision_basis[:limit],
             risks=_texts(raw.get("risks")),
             limitations=limitations[:MAX_LIST],
             insufficient_signal=not (logline and beats),
@@ -468,8 +493,8 @@ class StoryAgent(Agent):
         return kept
 
     @staticmethod
-    def _beats(raw, known_urls: set, analysed: dict, valid: set
-               ) -> tuple[list[StoryBeat], list[str]]:
+    def _beats(raw, known_urls: set, analysed: dict, valid: set,
+               *, limit=MAX_BEATS) -> tuple[list[StoryBeat], list[str]]:
         """Build the beat list, dropping what cannot be grounded.
 
         A beat is DROPPED (not downgraded) when its clip was not analysed,
@@ -484,7 +509,7 @@ class StoryAgent(Agent):
         if not isinstance(raw, list):
             return out, []
 
-        for item in raw[:MAX_BEATS]:
+        for item in raw[:limit]:
             if not isinstance(item, dict):
                 continue
             cid = item.get("clip_id")
@@ -503,6 +528,8 @@ class StoryAgent(Agent):
                 else:
                     bad_ref += 1
 
+            if len(out) >= MAX_BEATS and (moment_ref is None or moment_ref >= 12):
+                continue
             urls = [u for u in (item.get("evidence_urls") or [])
                     if isinstance(u, str)][:4]
             real_urls = [u for u in urls if u in known_urls]

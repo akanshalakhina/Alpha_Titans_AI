@@ -60,6 +60,9 @@ from .pipeline_bridge import SERVER_DIR  # noqa: F401  (ensures sys.path)
 import vision as _vision                 # existing module, unmodified
 
 from . import json_repair as _repair
+from . import spend_guard as _spend_guard
+
+_REAL_URLOPEN = urllib.request.urlopen
 
 DEFAULT_MODEL = {"anthropic": "claude-sonnet-4-5", "openai": "gpt-4o"}
 DEFAULT_BASE = {"anthropic": "https://api.anthropic.com",
@@ -459,6 +462,21 @@ def prefer_for(agent: str) -> str | None:
     return "claude" if agent in names else None
 
 
+def answer_identity(agent: str) -> list:
+    """Every setting that decides which model actually answers `agent`.
+
+    A cache key that names only the configured primary model (gpt-oss-20b)
+    reused a Claude-written story after Claude was switched off, and would
+    keep a Gemini answer after the vision model changed. Keys built with
+    this change whenever the answering model can.
+    """
+    fb = claude_fallback()
+    vp = vision_profile()
+    return [provider() if api_key() else None, model() if api_key() else None,
+            prefer_for(agent), fb["model"] if fb else None,
+            vp["model"] if vp else None, _env("AT_FALLBACK_EFFORT")]
+
+
 def claude_fallback() -> dict | None:
     """Claude as the stand-in when the configured provider fails, or None.
 
@@ -852,7 +870,8 @@ class LLMClient:
         if (reply.truncated and (parsed is None or how == "fragment")
                 and max_tokens < _MAX_RETRY_TOKENS):
             wider = min(max_tokens * 2, _MAX_RETRY_TOKENS)
-            retried = self.complete(prompt, wider, images, retries, effort)
+            retried = self.complete(prompt, wider, images, retries, effort,
+                                    **({"prefer": prefer} if prefer else {}))
             _carry_cost(retried, reply)
             parsed, how = _repair.parse(retried.text)
             if how not in ("clean", "empty"):
@@ -885,7 +904,8 @@ class LLMClient:
                 and not reply.error):
             again = self.complete(
                 _repair.with_complaint(prompt, reply.text),
-                max_tokens, images, retries, effort)
+                max_tokens, images, retries, effort,
+                **({"prefer": prefer} if prefer else {}))
             _carry_cost(again, reply)
             parsed, how = _repair.parse(again.text)
             if parsed is not None:
@@ -984,6 +1004,8 @@ class LLMClient:
             if effort in EFFORTS and _takes_effort(use_model):
                 body["reasoning_effort"] = effort
 
+        if urllib.request.urlopen is _REAL_URLOPEN:   # tests inject a fake transport
+            _spend_guard.check(use_base + path, f"model {use_model}")
         req = urllib.request.Request(use_base + path,
                                      data=json.dumps(body).encode(),
                                      headers=headers, method="POST")

@@ -86,6 +86,9 @@ def start(http=urllib.request.urlopen) -> dict:
     url = API.format(**t)
     now = _call("GET", url, tok, http).get("status", "UNKNOWN")
     if now in STOPPED:
+        if http is urllib.request.urlopen:
+            from agents.tools.spend_guard import check
+            check(url, "VM start")
         _call("POST", url + "/start", tok, http)
         return {"vm": t["name"], "status": "STARTING", "was": now}
     return {"vm": t["name"], "status": now, "was": now}

@@ -1078,6 +1078,29 @@ def test_exact_timeline_evidence_is_mandatory(monkeypatch, failure):
         assert result["score"] is None
 
 
+@pytest.mark.parametrize("duration, held", [(14.497, False), (14.4, True)])
+def test_evidence_gate_allows_plan_rounding_at_the_clip_end(monkeypatch, duration, held):
+    # 17 Jul s1: a shot ending at 50.98 on a 50.978333s clip was held as
+    # "Unverifiable source duration" although it is the clip's last frame.
+    from agents import creative_hook as director
+    edit = _opening()  # its last shot ends at 14.5
+    rows = [{"id": tag, "text_matches": True, "replay": False, "clear": True}
+            for tag in ["1", "2", "3"]]
+    ctx = Mock()
+    ctx.llm.complete_json.return_value = ({"shots": rows, "coherent": True}, None)
+    clips = Mock()
+    clips.by_id.return_value.technical.duration = duration
+    asked = []
+    monkeypatch.setattr(shot_check, "strip_jpeg", lambda path, times, *a, **k: asked.extend(times) or b"frames")
+    result = director.evidence_gate(ctx, Mock(), clips, edit, {})
+    if held:
+        assert result["decision"] == "HOLD"
+        assert "Unverifiable source duration" in result["reason"]
+    else:
+        assert result is None
+        assert max(asked) <= duration
+
+
 def test_competition_accepts_only_anchored_nonoverlapping_cold_open():
     from agents import creative_hook as director
     options = {i: (seg(i, "a.mov", start, 2), True)
@@ -1147,3 +1170,103 @@ def test_release_gate_never_approves_a_held_cut():
     item = package.Item(kind="long", job_id="x", verdict="PASS", score=90.0,
                         creative_reviews=[{"decision": "HOLD", "score": 90.0}])
     assert package._release_issue(item) == "Creative approval missing or below threshold"
+
+
+# With review on: three candidate plans, then one replan of the shortfall.
+@pytest.mark.parametrize("review_enabled,attempts", [(True, 4), (False, 1)])
+def test_a_six_second_excerpt_is_not_a_long_video(monkeypatch, review_enabled, attempts):
+    from agents import creative_hook as hook, graph
+    clips = _set(60.0)
+    source = SimpleNamespace(payload=clips, artifact_id="source")
+    runtime = Mock()
+    runtime.store.get.side_effect = lambda job, kind, model: source if kind == "ClipAnalysis" else None
+    monkeypatch.setattr(graph, "runtime_for", lambda job: runtime)
+    monkeypatch.setattr(graph, "_run_node", lambda *args: args[-1](Mock()))
+    monkeypatch.setattr(graph, "_check_cancelled", lambda job: None)
+    monkeypatch.setattr(hook, "review_enabled", lambda: review_enabled)
+    monkeypatch.setattr(graph.EditingDirectorAgent, "_cut_cap", lambda *args: 6.0)
+    monkeypatch.setattr(hook, "repair_long", lambda *args: None)
+    for name in ("compete", "picture_rewrite", "adaptive_story", "review_draft"):
+        monkeypatch.setattr(hook, name, Mock(side_effect=AssertionError(name)))
+    excerpt = plan(seg(1, "a.mov", 0, 3.0), seg(2, "a.mov", 10, 3.83)).model_copy(
+        update={"target_seconds": 60.0, "total_duration": 6.43})
+    draft = Mock(return_value=SimpleNamespace(payload=excerpt, artifact_id="too-short"))
+    monkeypatch.setattr(graph.EditingDirectorAgent, "execute", draft)
+    out = graph.node_editing_director({"job_id": "long"})
+    assert draft.call_count == attempts
+    assert graph.route_after_edit(out) == "hold"
+    record = out["creative_reviews"][-1]
+    assert record["target_seconds"] == 60 and record["planned_seconds"] == 6.43
+    assert record["duration_issue"] and not record.get("review_only_plan")
+    assert not hook.best_review_draft([dict(record, score=95, answer_shot=2)])
+
+
+def test_long_repair_keeps_approved_steps_excludes_the_rejected_interval(monkeypatch):
+    from agents import creative_hook as hook
+    from agents.artifacts import VisualHook
+    clips = _set(60.0)
+    shots = [seg(i, "a.mov", start, 5).model_copy(update={"beat_index": i})
+             for i, start in enumerate(range(3, 114, 12), 1)]
+    pair = VisualHook.model_validate(_pair())
+    edit = plan(*shots).model_copy(update={"target_seconds": 60.0, "visual_hook": pair})
+    report = dict(issues=["replace_shots"], replace_shots=[4], reason="blocked",
+                  rewrite="show a visible step", decision="REWRITE")
+    request = hook.rewrite_request(edit, report, None, 1)
+    ctx = Mock()
+    ctx.job.settings.transition_duration = 0.4
+    monkeypatch.setenv("AT_SHOT_CHECK", "1")
+
+    def screen(ctx, span, clips, candidates, rules):
+        assert rules == {"duration_insert": True}
+        return [s.model_copy(update={"score": 8}) for s in candidates]
+
+    monkeypatch.setattr(shot_check, "review_selection", screen)
+    recut = hook.repair_long(ctx, Mock(), edit, clips, request, report, None, 6.0)
+    assert recut is not None
+    assert select_tools.duration_issue(60.0, recut.total_duration) is None
+    assert [s.beat_index for s in recut.segments if s.beat_index] == [1, 2, 3, 5, 6, 7, 8, 9, 10]
+    assert all(s.end <= shots[3].start or s.start >= shots[3].end for s in recut.segments)
+    for panel, beat in ((recut.visual_hook.setup, 2), (recut.visual_hook.reveal, 3)):
+        assert recut.segments[panel.shot-1].beat_index == beat
+    assert not hook._conflict(hook._timeline(recut), [])
+    opening = hook.rewrite_request(edit, dict(report, replace_shots=[1]), None, 1)
+    assert hook.repair_long(ctx, Mock(), edit, clips, opening, report, None, 6.0) is None
+
+
+def test_opening_cards_use_their_own_checked_lead_ins(monkeypatch):
+    from agents import creative_hook as hook
+    from agents.artifacts import VisualHook
+    from agents.tools.render_tools import compile_render_spec
+    edit = _opening().model_copy(update={"canvas": (1080, 1920)})
+    pair = VisualHook.model_validate(_pair())
+    clips, ctx = Mock(), Mock()
+    clips.canvas = edit.canvas
+    clips.by_id.return_value.technical.display = (1920, 1080)
+    ctx.job.settings.framing = "fill"
+    good = dict(clear=True, clipped=False, blocked_by_frame=[0] * 5,
+                blocked=0, margins_clear=True, box=[14, 20, 48, 85])
+    rows = {0: good, 1: dict(good, box=[60, 5, 97, 80])}
+
+    def check(ctx, span, clips, windows):
+        assert [s.end for s in windows] == [8, 12]
+        assert [s.duration for s in windows] == [1.0, 1.5]
+        return rows
+
+    monkeypatch.setattr(shot_check, "inspect_windows", check)
+    chosen = hook.frame_panels(ctx, Mock(), clips, edit.segments, pair)
+    assert chosen.setup_crop and chosen.reveal_crop and chosen.setup_crop != chosen.reveal_crop
+    assert VisualHook.model_validate_json(chosen.model_dump_json()) == chosen
+    observed = Mock(return_value=b"frame")
+    monkeypatch.setattr(shot_check, "strip_jpeg", observed)
+    cropped = edit.model_copy(update={"visual_hook": chosen})
+    for tag, crop in (("1A", chosen.setup_crop), ("1B", chosen.reveal_crop)):
+        hook._review_strip(cropped, tag, "source", [1])
+        observed.assert_called_with("source", [1], crop=crop)
+    base = compile_render_spec("j", "b", "s", edit.model_copy(update={"visual_hook": pair}))
+    new = compile_render_spec("j", "b", "s", cropped)
+    assert base.segments[0].cache_key != new.segments[0].cache_key
+    assert base.segments[1:] == new.segments[1:]
+    rows[1] = dict(good, blocked=43)
+    assert hook.frame_panels(ctx, Mock(), clips, edit.segments, pair) is None
+    ctx.job.settings.framing = "fit"
+    assert hook.frame_panels(ctx, Mock(), clips, edit.segments, pair) is None

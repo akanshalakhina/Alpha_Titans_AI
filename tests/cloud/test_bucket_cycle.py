@@ -4,6 +4,7 @@ video per day, written next to it, with DONE.json written last.
 
 Everything here runs against a fake `gcloud storage` - no bucket, no VM.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -119,6 +120,7 @@ def fake(tmp_path, monkeypatch):
             s2_ok = not fake.s2_fails or (only and fake.s2_heals)
             items = [{"job_id": "p63-20260716-long", "kind": "long",
                       "status": "done", "verdict": "PASS", "score": 81.0,
+                      "target_seconds": 60.0, "rendered_seconds": 59.6,
                       "video": str(video), "thumbnail": str(thumb)},
                      {"job_id": "p63-20260716-s1", "kind": "short",
                       "status": "done", "verdict": "PASS", "score": 77.0,
@@ -142,11 +144,39 @@ def fake(tmp_path, monkeypatch):
             old = json.loads((build / "package.json").read_text())["items"]
             fresh = {i["job_id"]: i for i in items}
             items = [fresh[i["job_id"]] if i["job_id"] in only else i for i in old]
-        (build / "package.json").write_text(json.dumps({"items": items}))
+        run_id = cmd[cmd.index("--run-id") + 1]
+        fake.ids.append(run_id)
+        if fake.no_receipt:
+            return P(fake.exit_code)
+        if fake.review_only:
+            video.write_bytes(b"private draft")
+            items = [{"job_id": "p63-20260716-long", "kind": "long", "video": str(video),
+                      "status": "skipped", "verdict": "HOLD", "score": 70.0}]
+        targets = only or [item["job_id"] for item in items]
+        for item in items:
+            if item["job_id"] not in targets:
+                continue
+            item["run_id"] = run_id
+            if item.get("video"):
+                item["video_sha256"] = hashlib.sha256(Path(item["video"]).read_bytes()).hexdigest()
+                item["release_status"] = ("AWAITING_APPROVAL" if item["status"] == "done"
+                                          else "REVIEW_ONLY")
+            else:
+                item["release_status"] = "HELD" if item.get("verdict") == "HOLD" else "FAILED"
+        receipt = {"package_id": "p63-20260716", "run_id": run_id,
+                   "run_state": "complete", "finished": "2026-12-16T12:00:00",
+                   "run_targets": sorted(targets), "shorts_planned": max(0, len(items) - 1),
+                   "done": sum(item["status"] == "done" for item in items), "items": items}
+        fake.adjust(receipt)
+        (build / "package.json").write_text(json.dumps(receipt))
+        return P(fake.exit_code)
 
-        class R:
-            returncode = 0 if fake.produce else 1
-        return R()
+    fake.exit_code = 0
+    fake.no_receipt = False
+    fake.review_only = False
+    fake.adjust = lambda receipt: None
+    fake.ids = []
+    fake.build = build
     fake.produce = True
     fake.held = False
     fake.s2_fails, fake.s2_heals = False, True
@@ -273,3 +303,99 @@ def test_a_failed_item_that_never_heals_closes_the_day_with_what_shipped(fake):
     assert dest + "FAILED.json" not in fake.bucket
     assert fake.runs == [None, ["p63-20260716-s2"]]
     assert B.main(["--pending"]) == 0
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 2, -9])
+def test_old_manifest_is_not_a_new_delivery(fake, exit_code):
+    # First stage a real-looking old draft, then leave it on disk and let
+    # the next worker exit without ever producing a completion receipt.
+    fake.review_only = True
+    B.build_day("20260716")
+    before = len(fake.calls)
+    fake.no_receipt = True
+    fake.exit_code = exit_code
+    with pytest.raises(B.ItemsFailed) as exc:
+        B.build_day("20260716")
+    assert exc.value.delivered == 0
+    assert len(set(fake.ids)) == 2
+    assert not any(call[0] == "cp" and call[-1].startswith("gs://")
+                   for call in fake.calls[before:])
+
+
+@pytest.mark.parametrize("bad", ["wrong_job", "wrong_run", "unfinished", "partial",
+                                 "duplicate", "wrong_target", "old_item", "pending",
+                                 "wrong_status", "changed_bytes", "missing_video",
+                                 "no_duration", "short_master", "no_target"])
+def test_no_upload_before_whole_receipt_and_media_are_valid(fake, bad):
+    def corrupt(rec):
+        rows = rec["items"]
+        if bad == "wrong_job":
+            rec["package_id"] = "previous-day"
+        elif bad == "wrong_run":
+            rec["run_id"] = "previous-attempt"
+        elif bad == "unfinished":
+            rec["run_state"] = "running"
+        elif bad == "partial":
+            rows.pop()
+        elif bad == "duplicate":
+            rows[-1] = rows[0]
+        elif bad == "wrong_target":
+            rec["run_targets"] = []
+        elif bad == "old_item":
+            rows[0]["run_id"] = "old"
+        elif bad == "pending":
+            rows[-1]["status"] = "pending"
+        elif bad == "wrong_status":
+            rows[0]["release_status"] = "APPROVED"
+        elif bad == "no_duration":
+            rows[0].pop("rendered_seconds")
+        elif bad == "short_master":
+            rows[0]["rendered_seconds"] = 6.5
+        elif bad == "no_target":
+            rows[0].pop("target_seconds")
+        elif bad == "changed_bytes":
+            Path(rows[1]["video"]).write_bytes(b"other render")
+        elif bad == "missing_video":
+            Path(rows[1]["video"]).unlink()
+
+    fake.adjust = corrupt
+    assert B.main([]) == 1
+    assert B._attempts() == {"20260716": 1}
+    assert not any("/finished/" in key for key in fake.bucket)
+    assert B.main(["--pending"]) == 10
+
+
+def test_nonzero_worker_cannot_close_a_day_even_with_matching_manifest(fake):
+    fake.exit_code = 2
+    assert B.main([]) == 1
+    assert B.main([]) == 1
+    finished = [key for key in fake.bucket if "/finished/" in key]
+    assert finished == [f"{ROOT}/finished/2026/07/16/FAILED.json"]
+
+
+def test_review_only_delivery_is_not_approved_and_old_plan_is_not_sent(fake):
+    fake.review_only = True
+    (fake.build / "posting_plan.md").write_text("stale details")
+    assert B.main([]) == 0
+    dest = f"{ROOT}/finished/2026/07/16/"
+    marker = json.loads(fake.bucket[dest + "DONE.json"])
+    assert marker["release_counts"] == {
+        "REVIEW_ONLY": 1, "HELD": 0, "FAILED": 0, "AWAITING_APPROVAL": 0,
+    }
+    assert marker["items"][0]["release_status"] == "REVIEW_ONLY"
+    assert marker["run_id"] == fake.ids[-1]
+    assert marker["items"][0]["video_sha256"] == hashlib.sha256(b"private draft").hexdigest()
+    assert not any(key.endswith("posting_plan.md") for key in fake.bucket)
+    assert B._attempts() == {} and B._retries() == {}
+
+
+def test_retry_crash_never_credits_the_prior_pass(fake):
+    fake.s2_fails = True
+    assert B.main([]) == 1
+    fake.no_receipt = True
+    fake.exit_code = 2
+    assert B.main([]) == 1
+    dest = f"{ROOT}/finished/2026/07/16/"
+    assert dest + "FAILED.json" in fake.bucket
+    assert dest + "DONE.json" not in fake.bucket
+    assert fake.runs == [None, ["p63-20260716-s2"]]

@@ -86,6 +86,9 @@ def query(sql: str, project: str, location: str, token: str,
         raise BigQueryError("no Google identity: sign in with gcloud on a "
                             "workstation, or run on the VM")
     base = API.format(project=urllib.parse.quote(project))
+    if http is urllib.request.urlopen:
+        from agents.tools.spend_guard import check
+        check(base, "BigQuery")
     first = _call(f"{base}/queries", token,
                   {"query": sql, "useLegacySql": False, "location": location,
                    "timeoutMs": int(timeout * 1000)}, http, timeout + 15)

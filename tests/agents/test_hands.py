@@ -390,3 +390,100 @@ def test_a_short_is_filled_to_its_length_with_clean_moments_only():
     assert sum(s.duration for s in out) > 1.25 * 12.0, "not capped like a long video"
     assert added and all(s.start >= 100 for s in added), "only clean moments are added"
     assert [s.start for s in out if s.beat_index] == [90, 20, 60], "story order kept"
+
+
+def test_obstruction_measures_the_connection_not_just_average_or_peak():
+    assert SC.obstruction(20, [0, 0, 95, 0, 0]) == 20
+    assert SC.obstruction(30, [0, 70, 80, 0, 0]) == 70
+    assert SC.obstruction(15, [75, 0, 0, 0, 0], opening=True) == 75
+    assert SC.obstruction(16, [0, 0, 0, 0, 80], closing=True) == 80
+    assert SC.obstruction(65, [0] * 5) == 65
+    for malformed in ([True] * 5, [95] * 4, [float("nan")] * 5, "80", None):
+        assert SC.obstruction(35, malformed) == 35
+        assert SC.obstruction(None, malformed) is None
+    assert SC._scores({"scores": [float("nan")]}, 1) is None
+
+
+def test_rendered_review_checks_hidden_bookends_and_keeps_visible_handwork(monkeypatch):
+    monkeypatch.setenv("AT_VISUAL_REVIEW", "1")
+    samples = []
+
+    def pictured(path, times, canvas, fill):
+        samples.append(times)
+        return b"frame"
+
+    monkeypatch.setattr(SC, "strip_jpeg", pictured)
+    review, _ = _review([
+        {"score": 9, "blocked": 16, "blocked_by_frame": [80, 0, 0, 0, 0]},
+        {"score": 8, "blocked": 16, "blocked_by_frame": [0, 0, 80, 0, 0]},
+        {"score": 9, "blocked": 16, "blocked_by_frame": [0, 0, 0, 0, 80]}])
+    assert [len(seq) for seq in samples] == [5, 5, 5]
+    assert [s.blocked for s in review.shots] == [80.0, 16.0, 80.0]
+    assert review.weak == [1, 3]
+
+
+def test_even_a_two_shot_draft_can_lose_a_hidden_shot(monkeypatch):
+    monkeypatch.setenv("AT_SHOT_CHECK", "1")
+    _frames(monkeypatch)
+    ctx, clips = Mock(), Mock()
+    clips.canvas = (1920, 1080)
+    clips.by_id.return_value.technical.display = (1920, 1080)
+    hidden = {"clear": True, "blocked": 35, "blocked_by_frame": [0, 85, 90, 0, 0]}
+    shown = {"clear": True, "blocked": 10, "blocked_by_frame": [10] * 5}
+    ctx.llm.complete_json.return_value = ({"shots": [hidden, shown]}, None)
+    kept = SC.review_selection(ctx, Span(), clips, [_shot(1, 1), _shot(2, 2)], {})
+    assert [s.index for s in kept] == [2]
+    assert ctx.llm.complete_json.call_count == 1
+
+
+def test_all_hidden_candidates_cannot_reenter_through_motion_fallback(monkeypatch):
+    _frames(monkeypatch)
+    monkeypatch.setattr(SC, "CANDIDATES", 2)
+    monkeypatch.setenv("AT_BLOCK_LIMIT", "60")
+    seer = HandSeer([9, 8], [70, 80])
+    picked = SC.choose(seer, Span(), busy_clip(), 5.0, [], "gear",
+                       (1080, 1920), "fill")
+    assert picked is not None and picked[0] == picked[1]
+
+
+def test_a_clear_tail_is_rescued_only_after_checking_the_exact_trim(monkeypatch):
+    original = [_shot(i, i) for i in (1, 2, 3)]
+    blocked = {"clear": True, "blocked": 80, "blocked_by_frame": [90, 85, 0, 0, 0]}
+    seen = []
+    measured = {"clear": True, "blocked": 5, "blocked_by_frame": [5] * 5,
+                "clipped": False, "same_step": True, "progress": False}
+
+    def check(ctx, span, clips, proposals, *, bookends):
+        assert not bookends and len(proposals) == 1
+        seen.append((proposals[0].start, proposals[0].end))
+        return {0: dict(measured)}
+
+    monkeypatch.setattr(SC, "inspect_windows", check)
+    for same_step, progress in ((True, False), (False, True), (True, True)):
+        measured.update(same_step=same_step, progress=progress)
+        selected = list(original)
+        rows = {1: dict(blocked)}
+        SC._recover_obstructed(Mock(), Span(), Mock(), selected, rows)
+        if same_step and progress:
+            assert selected[1].start == 22 and selected[1].duration == 2
+            assert rows[1]["blocked"] == 5
+        else:
+            assert selected == original and rows[1] == blocked
+    assert seen == [(22, 24)] * 3
+
+
+def test_inserts_require_visible_progress_and_complete_measurements(monkeypatch):
+    monkeypatch.setenv("AT_SHOT_CHECK", "1")
+    _frames(monkeypatch)
+    ctx, clips = Mock(), Mock()
+    clips.canvas = (1920, 1080)
+    clips.by_id.return_value.technical.display = (1920, 1080)
+    good = dict(clear=True, blocked=5, progress=True, clipped=False,
+                visibility=8, blocked_by_frame=[5] * 5)
+    rows = [good, dict(good, progress=False), dict(good, clipped=True),
+            dict(good, visibility=5), dict(good, blocked_by_frame=None),
+            dict(good, blocked_by_frame=[5, 60, 75, 5, 5])]
+    ctx.llm.complete_json.return_value = ({"shots": rows}, None)
+    result = SC.review_selection(ctx, Span(), clips, [_shot(i) for i in range(1, 7)],
+                                 {"duration_insert": True})
+    assert [(s.index, s.score) for s in result] == [(1, 8)]

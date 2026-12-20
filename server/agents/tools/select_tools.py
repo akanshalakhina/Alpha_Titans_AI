@@ -20,11 +20,13 @@ reimplementation of it that could drift.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from ..artifacts import ClipAnalysis, ClipAnalysisSet, Segment
 from .analysis_tools import read_manifest, run_pipeline_stage
 from .pipeline_bridge import build_video
+from .focus import steady_evidence
 
 
 # --------------------------------------------------------------- windows
@@ -218,8 +220,9 @@ def calm_windows(clip: ClipAnalysis, length: float, taken=None, k: int = 3,
 
     In build footage most motion is a hand or an arm, so the busiest windows
     are mostly hands. A finished model resting on the table barely moves and
-    was never offered as a choice. These are candidates only: the shot check
-    still looks at each one, so an empty table or a dead stretch loses there.
+    was never offered as a choice. When we have central edge coverage,
+    keep blank stretches from crowding out real candidates. The same shot
+    check must still confirm the subject, framing and action.
     """
     dur = clip.technical.duration
     if length > dur or length <= 0:
@@ -229,6 +232,7 @@ def calm_windows(clip: ClipAnalysis, length: float, taken=None, k: int = 3,
     series = d.get("ydif") or []
     if rate <= 0 or not series:
         return []
+    support = steady_evidence(series, clip.motion.center_edges)
     scored = []
     t = 0.0
     while t + length <= dur + 1e-6:
@@ -240,12 +244,17 @@ def calm_windows(clip: ClipAnalysis, length: float, taken=None, k: int = 3,
                 # mean motion, plus a share of the peak so one hand passing
                 # through an otherwise still shot does not look steady
                 calm = sum(values) / len(values) + 0.25 * max(values)
-                scored.append((calm, round(t, 2)))
+                detail = support[i0:i1]
+                # A single glimpse amid blank frames isn't a usable hold.
+                # With old measurements retain the motion-only ordering.
+                if not detail or sum(v > 0 for v in detail) >= 0.7 * len(values):
+                    evidence = sum(detail) / len(values)
+                    scored.append((-evidence, calm, round(t, 2)))
         t += step
     scored.sort()
     gap = max(length, spread)
     out: list[tuple[float, float, float]] = []
-    for _calm, a in scored:
+    for _, _calm, a in scored:
         if all(abs(a - x) >= gap for x, _, _ in out):
             b = round(a + length, 2)
             out.append((a, b, round(float(build_video.window_score(d, a, b)), 3)))
@@ -410,6 +419,210 @@ STORY_TOP_UP_FACTOR = 2.0
 STORY_MIN_LOOK = 6.0
 
 
+def long_form(canvas, target_seconds):
+    """Use the brief, never the number of shots left after visual review."""
+    return (isinstance(canvas, (list, tuple)) and len(canvas) == 2
+            and canvas[0] > canvas[1] and (target_seconds or 0) >= 60)
+
+
+def duration_issue(target, seconds):
+    """A long master must be within one minimum edit of the requested length."""
+    if (type(target) not in (float, int) or not math.isfinite(target) or target <= 0):
+        return "No valid requested duration for the long edit"
+    if (type(seconds) not in (float, int) or not math.isfinite(seconds) or seconds <= 0):
+        return "No verified duration for the long edit"
+    if abs(target - seconds) <= TOP_UP_MIN:
+        return None
+    return (f"Long edit {seconds:.1f}s vs {target:.1f}s requested; "
+            "not enough distinct verified footage at the requested length"
+            if seconds < target else
+            f"Long edit {seconds:.1f}s exceeds {target:.1f}s requested")
+
+
+def _story_slot(shots, extra):
+    """Insert only between the bookends, on the source's own timeline."""
+    lower, upper = 1, len(shots) - 1
+    distances = {}
+    for i, shot in enumerate(shots):
+        if shot.clip_id != extra.clip_id:
+            continue
+        if extra.start >= shot.end:
+            lower = max(lower, i + 1)
+            distances[i + 1] = extra.start - shot.end
+        elif extra.end <= shot.start:
+            upper = min(upper, i)
+            distances[i] = min(distances.get(i, math.inf), shot.start - extra.end)
+        else:
+            return None
+    possible = [slot for slot in distances if lower <= slot <= upper]
+    return min(possible, key=lambda slot: (distances[slot], slot), default=None)
+
+
+def _release_windows(clip, length, taken, limit):
+    """Seek a visible action followed by a readable release, not peak motion.
+
+    Require persistent detail on both sides. This only nominates candidates;
+    only the independent five-frame check can confirm visible progress.
+    """
+    motion = clip.motion
+    values, edges = motion.ydif_series, motion.center_edges
+    if not values or len(values) != len(edges) or motion.sample_fps <= 0:
+        return []
+    rate = motion.sample_fps
+    width = round(length * rate)
+    if width < 6 or width > len(values):
+        return []
+    scale = max(1.0, motion.mean_ydif)
+    detail = max(1.0, sum(edges) / len(edges))
+    hold = max(2, round(0.3 * width))
+    ranked = []
+    for i in range(0, len(values)-width+1, max(1, round(rate/2))):
+        a, b = round(i/rate, 2), round(i/rate + length, 2)
+        if b > clip.technical.duration or _overlaps(a, b, taken):
+            continue
+        motion_samples = values[i:i+width]
+        features = edges[i:i+width]
+        if min(features) <= 1:
+            continue
+        moving = sum(motion_samples[:-hold]) / (width-hold)
+        released = sum(motion_samples[-hold:]) / hold
+        if not (moving > 0.4 * scale and released < moving):
+            continue
+        # Prefer steadier post-action views and consistent detail across time.
+        activity = min(1.0, moving/scale) / (1 + max(0, moving/scale-1.5))
+        value = activity * min(1.0, min(features)/detail) / (1 + released/scale)
+        ranked.append((-value, a, b))
+    chosen = []
+    for score, a, b in sorted(ranked):
+        if not any(a < y and b > x for x, y, _ in chosen):
+            chosen.append((a, b, -score))
+            if len(chosen) == limit:
+                break
+    return chosen
+
+
+def _duration_pool(clips, shots, avoid, vision, cap, limit):
+    """Measured windows only. Reserve actual observed actions before motion peaks."""
+    from .temporal import action_window
+    taken = {}
+    for shot in shots:
+        taken.setdefault(shot.clip_id, []).append((shot.start, shot.end))
+    for source, start, end in avoid:
+        taken.setdefault(source, []).append((start, end))
+    chosen = {shot.clip_id for shot in shots}
+    sources = [clip for clip in clips.usable_clips if clip.clip_id in chosen]
+    pool = []
+
+    def offer(clip, window, label):
+        start, end, score = window[:3]
+        occupied = taken[clip.clip_id]
+        if (not 0 <= start < end <= clip.technical.duration or
+                not TOP_UP_MIN <= end-start <= cap + 0.001 or
+                _overlaps(start, end, occupied)):
+            return
+        segment = Segment(index=len(pool)+1, clip_id=clip.clip_id, start=start, end=end,
+                          duration=round(end-start, 2), score=score,
+                          orientation=clip.technical.orientation, reason=label)
+        if _story_slot(shots, segment) is not None:
+            pool.append(segment)
+            occupied.append((start, end))
+
+    for clip in sources:
+        view = vision.for_clip(clip.clip_id) if vision else None
+        for moment in view.interesting_moments if view else []:
+            seq = moment.sequence
+            if not seq or seq.kind == "pickup":
+                continue
+            window = action_window(clip, moment, taken[clip.clip_id], cap)
+            if window:
+                offer(clip, window, "observed: " + moment.what[:128])
+            if len(pool) == limit:
+                return pool
+    # A single bounded inspection pass, with multiple shot lengths so a
+    # sub-cut gap does not force trimming a window after it was checked.
+    for length in dict.fromkeys((cap, min(cap, 4.0), min(cap, 2.5))):
+        for clip in sources:
+            per_source = max(2, math.ceil(limit / (2 * len(sources))))
+            windows = _release_windows(clip, length, taken[clip.clip_id], per_source)
+            if len(windows) < per_source:
+                windows.extend(top_windows(clip, length, taken[clip.clip_id], k=limit,
+                                          spread=clip.technical.duration / (2 * limit)))
+            before = len(pool)
+            for window in windows:
+                offer(clip, window, "possible additional build step, verify visible progress")
+                if len(pool) == limit:
+                    return pool
+                if len(pool) - before >= per_source:
+                    break
+    return pool
+
+
+def _fit_inserts(candidates, need, xfade, raw_room):
+    """Bounded subset selection in hundredths; never stretch or loop a shot."""
+    # Same added runtime can cost different raw time with more transitions.
+    states = {(0, 0): (0.0, ())}
+    target = round(100 * need)
+    for idx, shot in enumerate(candidates):
+        net = round(100 * (shot.duration - xfade))
+        if net <= 0:
+            continue
+        for (added, count), (grade, subset) in list(states.items()):
+            elapsed = added + net
+            if (elapsed > target + round(100 * TOP_UP_MIN)
+                    or elapsed + round((count+1)*xfade*100) > raw_room):
+                continue
+            merit = grade + shot.score * net
+            key = (elapsed, count+1)
+            if key not in states or merit > states[key][0]:
+                states[key] = (merit, subset + (idx,))
+    best = min(states, key=lambda k: (abs(k[0]-target), -states[k][0], k[1]))
+    return [candidates[i] for i in states[best][1]]
+
+
+def restore_duration(clips, shots, *, target, xfade, cap, vision, avoid, verify):
+    """Recover time after preflight, using only *new*, checked assembly actions.
+
+    Do not move the opening/reveal, reuse rejected time, stretch a take,
+    or recursively grow the insert allowance from earlier length inserts.
+    """
+    total = total_with_crossfades([s.duration for s in shots], xfade)
+    need = round(target-total, 2)
+    cap = min(cap or TOP_UP_SHOT, TOP_UP_SHOT)
+    if (len(shots) < 2 or need <= TOP_UP_MIN or cap < TOP_UP_MIN
+            or not callable(verify) or not 0 <= xfade < TOP_UP_MIN):
+        return shots
+    anchors = sum(s.duration for s in shots if s.beat_index is not None)
+    allowance = round(100 * (anchors * STORY_TOP_UP_FACTOR - sum(s.duration for s in shots)))
+    # Do not spend a visual pass on a draft that cannot possibly fit, even
+    # if every insert passed. The graph can instead replan the full story.
+    if allowance < TOP_UP_MIN * 100 or allowance / 100 < need - TOP_UP_MIN:
+        return shots
+    limit = min(32, max(8, 3 * math.ceil(need / (cap-xfade))))
+    candidates = _duration_pool(clips, shots, avoid, vision, cap, limit)
+    if sum(s.duration - xfade for s in candidates) < need - TOP_UP_MIN - 0.001:
+        return shots
+    seen = set()
+    eligible = []
+    for checked in verify(candidates):
+        if (not 1 <= checked.index <= len(candidates) or checked.index in seen
+                or not STORY_MIN_LOOK <= checked.score <= 10):
+            continue
+        source = candidates[checked.index-1]
+        if ((checked.clip_id, checked.start, checked.end, checked.duration) !=
+                (source.clip_id, source.start, source.end, source.duration)):
+            continue
+        seen.add(checked.index)
+        eligible.append(checked.model_copy(update={
+            "caption": "", "beat_index": None, "detail_move": None,
+            "reason": "looked at: verified new action; " + source.reason}))
+    merged = list(shots)
+    for extra in _fit_inserts(eligible, need, xfade, allowance):
+        slot = _story_slot(merged, extra)
+        if slot is not None:
+            merged.insert(slot, extra)
+    return [s.model_copy(update={"index": i}) for i, s in enumerate(merged, 1)]
+
+
 def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
                      target_seconds: float | None,
                      avoid: list[tuple[str, float, float]] | None = None,
@@ -556,7 +769,7 @@ def top_up_to_target(clip_set: ClipAnalysisSet, segments: list[Segment],
                 index=1,                  # renumbered below
                 clip_id=clip.clip_id, start=st, end=en,
                 duration=round(en - st, 2), score=sc,
-                orientation=clip_set.orientation, caption="",
+                orientation=clip.technical.orientation, caption="",
                 reason=why))
             short = round(short - (en - st), 2)
             progress = True

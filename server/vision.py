@@ -138,6 +138,8 @@ def sample_frames(path: Path, duration: float, n: int) -> list[str]:
 def _post(path: str, payload: dict) -> dict:
     key = _env("AT_VISION_API_KEY")
     url = base_url() + path
+    from agents.tools.spend_guard import check
+    check(url, "vision")
     headers = {"Content-Type": "application/json"}
     if provider() == "anthropic":
         headers["x-api-key"] = key

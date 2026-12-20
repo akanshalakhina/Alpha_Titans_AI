@@ -169,7 +169,7 @@ TEAMS: tuple[Team, ...] = (
                    step="footage_report.write_report",
                    output="item:footage_report.md"),
              _step("short_picker", "Shorts picker",
-                   "Picks the liveliest part of the day for each Short.",
+                   "Pairs visible activity with a possible later result in each Short window.",
                    step="package.focus_windows",
                    output="package:package.json"),
          ), number=3),

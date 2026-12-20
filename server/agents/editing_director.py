@@ -60,6 +60,21 @@ def _learned(ctx) -> str:
     it. Nothing is read that did not clear all seven gates.
     """
     return _LN.guidance(ctx.store)
+
+
+def _edit_qa(ctx, clip_set) -> str:
+    """Earlier jobs' creative and visual review results, for this format.
+
+    Until now only the Story writer and the creative reviewer read these;
+    the plan that decides every shot never saw them. Advisory only: they
+    are review signals, not viewer data, and change no score or threshold.
+    """
+    try:
+        return _LN.editorial_guidance(getattr(ctx, "store", None),
+                                      getattr(ctx.job, "job_id", ""), clip_set.orientation)
+    except (AttributeError, TypeError, ValueError):
+        return ""
+from .tools import build_state as BS
 from .tools import select_tools as ST
 from .tools.llm_tools import LLMReply
 from .trace import TraceSpan
@@ -82,7 +97,7 @@ HOOK_MAX_CHARS = 34
 # a build step: action, chosen from the moments where something happens.
 STEADY_ROLES = ("hook", "payoff", "ending")
 
-PROMPT = """You are the editing director for a short video assembled from the clips below.
+PROMPT = """You are the editing director for a video assembled from the clips below.
 
 Every figure here was measured from the actual footage:
   mean_motion   average frame-to-frame luma difference (YDIF). Higher = busier.
@@ -121,7 +136,7 @@ RULES
   Use contrasting side, top, or three-quarter views when actually filmed.
 - Open on the most striking moment the footage has (the finished model
   moving, or the most satisfying step of the build), then keep it moving:
-  shots of 2-4 seconds, each showing something new.
+  {shot_lengths}, each showing something new.
 - A clip MAY be used more than once, as separate moments from it.
   Each use must be a different part of the clip showing something
   new - never the same action twice. A long clip usually has two or
@@ -172,6 +187,29 @@ def hook_line(raw) -> str:
     return line if 2 <= len(line.split()) <= 8 else ""
 
 
+# Three genuinely different ways to tell one build. Each uses only observed
+# footage; none may invent a step, a demonstration or a result.
+EDITORIAL_STYLES = {
+    "educational": (
+        "Educational: teach how the model is built. Open on the parts or the bare "
+        "base with a clear question about how it comes together. Show each distinct "
+        "construction step in build order, favouring shots where the connection "
+        "itself is visible. Give mechanical details (gears, motor, hub, axle) a "
+        "little more time. End on the finished model working, if that was recorded."),
+    "transformation": (
+        "Transformation: tell the change from one state to another. Open on the "
+        "clearest early state (the first model or the empty base), build through "
+        "the milestones that visibly change its shape, and save the clearest view "
+        "of the final form for the end. Skip steps that do not visibly change it."),
+    "curiosity": (
+        "Fast curiosity: open on the most surprising real result for no more than "
+        "two seconds, then ask how it was made, and move quickly through the most "
+        "visual steps with short cuts. Drop slow or repeated handling. Pay off by "
+        "returning to the result. The opening must not promise anything the "
+        "footage does not show."),
+}
+
+
 def rejected_windows(constraints: dict) -> list[tuple[str, float, float]]:
     """`replace_windows` from a revision, as (clip, start, end). Malformed
     rows are skipped: a constraint must never crash the planner."""
@@ -201,19 +239,25 @@ class EditingDirectorAgent(Agent):
                 music: Music | None = None,
                 animation: Animation | None = None,
                 transition: Transition | None = None,
-                caption: Caption | None = None
+                caption: Caption | None = None,
+                style: str | None = None
                 ) -> Artifact[EditPlan]:
         started = time.time()
+        if style is not None and style not in EDITORIAL_STYLES:
+            raise ValueError(f"unknown editorial style {style!r}")
         constraints = dict(revision_request.constraints) if revision_request else {}
 
         from . import creative_hook
-        story_first = (clip_set.canvas[0] > clip_set.canvas[1]
-                       and (clip_set.target_seconds or 0) >= 60)
+        story_first = ST.long_form(clip_set.canvas, clip_set.target_seconds)
+        from .tools import shot_check
+        screened_long = bool(story_first and shot_check.enabled()
+                             and ctx.llm.available() and story and story.beats)
         inputs_hash = self.hash_inputs(
-            "director-camera-v3-action", os.getenv("AT_DETAIL_CAMERA"), os.getenv("AT_ZOOM"),
+            "director-v6-evidence-bounds", shot_check.RECHECK_VERSION, os.getenv("AT_SMALL_SUBJECT_RECHECK"), style, os.getenv("AT_DETAIL_CAMERA"), os.getenv("AT_ZOOM"),
+            ctx.job.settings.transition_duration, os.getenv("AT_BLOCK_LIMIT"),
             creative_hook.VERSION, creative_hook.enabled(), story_first, ctx.job.settings.framing, ctx.job.settings.captions,
             # a finding approved since the last plan is a different input
-            _learned(ctx),
+            _learned(ctx) + _edit_qa(ctx, clip_set),
             [c.clip_id for c in clip_set.clips],
             clip_set.target_seconds, clip_set.canvas,
             constraints,
@@ -272,7 +316,7 @@ class EditingDirectorAgent(Agent):
         # ---- 1. reasoning, if a model is available -----------------------
         proposal, reject_reason, reply = self._ask_llm(
             ctx, span, clip_set, usable, constraints, vision, strategy,
-            story, voiceover, music, animation, transition, caption)
+            story, voiceover, music, animation, transition, caption, style=style)
 
         if reply is not None:
             cost = Cost(tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
@@ -360,7 +404,7 @@ class EditingDirectorAgent(Agent):
             notes = list(notes) + cap_notes
         segments, length_notes = ST.top_up_to_target(
             clip_set, segments,
-            None if constraints.get("skip_padding") else clip_set.target_seconds,
+            None if screened_long or constraints.get("skip_padding") else clip_set.target_seconds,
             avoid=rejected_windows(constraints),
             max_shot=min(cap or 4.0, 4.0) if story and story.beats else cap,
             screen=self._top_up_screen(ctx, span, clip_set, story),
@@ -399,9 +443,37 @@ class EditingDirectorAgent(Agent):
         # ---- 4b. captions, onto whichever segments show their clips -------
         segments, placed, unplaced = self._apply_captions(
             segments, caption, strict=bool(story and story.beats))
-        from .tools.shot_check import review_selection
-        segments = self._renumber(review_selection(
-            ctx, span, clip_set, segments, constraints))
+        before_check = list(segments)
+        screen_rules = {**constraints, "inspect_all": story_first or bool(story and story.beats)}
+        segments = self._renumber(shot_check.review_selection(
+            ctx, span, clip_set, segments, screen_rules))
+        preflight_issue = None
+        if not segments and before_check:
+            # Keep an auditable plan, but never resurrect a failed visual check
+            # as a renderable motion-only edit in the validation fallback.
+            preflight_issue = "No usable shots after framing and visibility checks"
+            segments = before_check
+        elif (forced and segments and segments[0].clip_id != forced
+              and any(s.clip_id == forced for s in before_check)):
+            preflight_issue = "The pinned opening was not visible"
+        elif screened_long:
+            xfade = ctx.job.settings.transition_duration
+            used = [(s.clip_id, s.start, s.end) for s in before_check]
+            previous = ST.total_with_crossfades([s.duration for s in segments], xfade)
+
+            def verify(windows):
+                return shot_check.review_selection(
+                    ctx, span, clip_set, windows, {"duration_insert": True})
+
+            segments = ST.restore_duration(
+                clip_set, segments, target=clip_set.target_seconds, xfade=xfade,
+                cap=min(cap or 6.0, 3.0 if constraints.get("step_cap_s") else 6.0),
+                vision=vision, avoid=used + rejected_windows(constraints), verify=verify)
+            current = ST.total_with_crossfades([s.duration for s in segments], xfade)
+            span.tool("edit.duration", requested=clip_set.target_seconds,
+                      after_review=previous, after_recovery=current, crossfade=xfade)
+            ctx.emit(f"length: {previous:.2f}s after review -> {current:.2f}s including "
+                     f"transitions (target {clip_set.target_seconds:.2f}s)")
         if caption is not None:
             placed = [(s.index, line.model_copy(update={"text": s.caption}))
                       for s in segments if s.caption for line in caption.lines
@@ -428,7 +500,7 @@ class EditingDirectorAgent(Agent):
             span.note(f"hook line on the opening shot: {hook_text!r}")
 
         visual_hook = None
-        if proposal is not None:
+        if proposal is not None and not preflight_issue:
             visual_hook, hook_reply = creative_hook.design(
                 ctx, span, clip_set, segments, story, constraints)
             if hook_reply is not None:
@@ -452,7 +524,8 @@ class EditingDirectorAgent(Agent):
                     [s.duration for s in segments], xfade),
                 target_seconds=clip_set.target_seconds,
                 canvas=clip_set.canvas,
-                strategy=(proposal or {}).get("strategy", "")[:300]
+                strategy=((f"[{style}] " if style else "")
+                          + (proposal or {}).get("strategy", ""))[:300]
                          if proposal else "deterministic motion-weighted plan",
                 opening_rationale=(proposal or {}).get("opening_rationale", "")[:400]
                                   if proposal else
@@ -460,6 +533,7 @@ class EditingDirectorAgent(Agent):
                 rejected=[{"clip_id": c.clip_id, "why": c.usability.reason}
                           for c in clip_set.clips if not c.usability.usable],
                 constraints_applied=sorted(constraints.keys()),
+                preflight_issue=preflight_issue,
                 # carried so it reaches compile_render_spec -> AT_XFADES.
                 # Every name is already a closed literal on the Transition
                 # artifact, and EditPlan re-filters on the way in.
@@ -484,6 +558,8 @@ class EditingDirectorAgent(Agent):
                 target_seconds=clip_set.target_seconds,
                 canvas=clip_set.canvas,
                 strategy="deterministic motion-weighted plan",
+                preflight_issue=preflight_issue or ("Invalid checked edit; review manually"
+                                                    if screen_rules["inspect_all"] else None),
                 opening_rationale="liveliest clip opens (pipeline default)",
                 xfade_list=self._xfades(ctx, transition),
             )
@@ -626,7 +702,8 @@ class EditingDirectorAgent(Agent):
                  music: Music | None = None,
                  animation: Animation | None = None,
                  transition: Transition | None = None,
-                 caption: Caption | None = None
+                 caption: Caption | None = None,
+                 style: str | None = None
                  ) -> tuple[dict | None, str, LLMReply | None]:
         """Returns (validated_proposal | None, reject_reason, reply | None)."""
         if not ctx.llm.available():
@@ -635,7 +712,7 @@ class EditingDirectorAgent(Agent):
         prompt = self._build_prompt(clip_set, usable, constraints, vision,
                                     strategy, story, voiceover, music,
                                     animation, transition, caption,
-                                    _learned(ctx))
+                                    _learned(ctx) + _edit_qa(ctx, clip_set), style=style)
         span.tool("llm.complete_json", provider=ctx.llm.describe().get("provider"),
                   model=ctx.llm.describe().get("model"),
                   prompt_chars=len(prompt))
@@ -659,7 +736,9 @@ class EditingDirectorAgent(Agent):
         # The reasoning budget is deliberately left at the model's
         # default here. This is the agent the whole cut rests on; the
         # five nodes that ask for the cheap setting are the small ones.
-        raw, reply = ctx.llm.complete_json(prompt, max_tokens=2600, prefer=prefer_for("editing_director"))
+        extra_beats = max(0, len(story.beats) - 10) if story and story.beats else 0
+        raw, reply = ctx.llm.complete_json(
+            prompt, max_tokens=2600 + 65 * min(30, extra_beats), prefer=prefer_for("editing_director"))
         if not reply.ok:
             return None, f"the model call failed ({reply.error})", reply
         if raw is None:
@@ -681,7 +760,7 @@ class EditingDirectorAgent(Agent):
                       animation: Animation | None = None,
                       transition: Transition | None = None,
                       caption: Caption | None = None,
-                      learned: str = "") -> str:
+                      learned: str = "", style: str | None = None) -> str:
         from .tools.pipeline_bridge import build_video
 
         rows = "\n".join(
@@ -712,7 +791,7 @@ class EditingDirectorAgent(Agent):
                             f"confidence {c.confidence:.0f}/100")
                 if c.interesting_moments:
                     bits.append("     moments:  " + "; ".join(
-                        f"{m.at:.1f}s {m.what}"
+                        f"{m.at:.1f}s {BS.moment_timing(m)}"
                         for m in c.interesting_moments[:12]))
                 vlines.append("\n".join(bits))
             vtext = "\n\nWHAT THE FOOTAGE SHOWS\n" + "\n".join(vlines)
@@ -934,7 +1013,18 @@ class EditingDirectorAgent(Agent):
                      "These constraints are\nnot advice - a deterministic "
                      "check enforces them after you reply:\n" + lines + "\n")
 
+        shot_lengths = "shots of 2-4 seconds"
+        if ST.long_form(clip_set.canvas, clip_set.target_seconds):
+            shot_lengths = ("shots of 4-8 seconds" if clip_set.target_seconds >= 120
+                            else "shots of 4-6 seconds")
+            ctext += ("\nLONG-FORM BRIEF: preserve the complete progression across the "
+                      "requested duration, even during a rewrite. Keep every supported "
+                      "story beat. Budget for the action through the release and for time "
+                      "lost at the joins. No repeated steps, unverified filler or short teaser.\n")
+        if style:
+            ctext += "\nEDITORIAL APPROACH FOR THIS PLAN\n" + EDITORIAL_STYLES[style] + "\n"
         return PROMPT.format(
+            shot_lengths=shot_lengths,
             learned=learned,
             clips=rows + vtext, orientation=clip_set.orientation,
             canvas="%dx%d" % clip_set.canvas,
@@ -1049,12 +1139,13 @@ class EditingDirectorAgent(Agent):
         # for three minutes is exhausting. Long horizontal videos get room
         # for a step of the build to play out (AT_MAX_CUT_LONG, default 8s).
         st = ctx.job.settings
-        if (st.orientation == "horizontal" and (st.target_seconds or 0) >= 120
+        if (st.orientation == "horizontal" and (st.target_seconds or 0) >= 60
                 and not os.environ.get("AT_MAX_CUT")):
+            default = LONG_CUT_CAP if st.target_seconds >= 120 else 6.0
             try:
-                cap = float(os.environ.get("AT_MAX_CUT_LONG") or LONG_CUT_CAP)
+                cap = float(os.environ.get("AT_MAX_CUT_LONG") or default)
             except ValueError:
-                cap = LONG_CUT_CAP
+                cap = default
         return round(max(build_video.MIN_SEG, cap), 1) if cap > 0 else None
 
     @staticmethod
@@ -1176,7 +1267,11 @@ class EditingDirectorAgent(Agent):
             want = float(s["target_seconds"])
             if beat is not None:
                 # Choose the final length BEFORE looking at candidate frames.
-                ceiling = 2.5 if beat.role == "hook" else 4.0
+                step = 4.0
+                if ST.long_form(clip_set.canvas, clip_set.target_seconds):
+                    standard = LONG_CUT_CAP if clip_set.target_seconds >= 120 else 6.0
+                    step = min(cut_cap or standard, standard)
+                ceiling = 2.5 if beat.role == "hook" else step
                 if constraints.get("step_cap_s") and beat.role not in ("payoff", "ending"):
                     ceiling = min(ceiling, 3.0)
                 want = min(want, ceiling)
@@ -1196,30 +1291,42 @@ class EditingDirectorAgent(Agent):
             if beat is not None and beat.moment_ref is not None and vision is not None and i:
                 vc = vision.for_clip(clip.clip_id)
                 moments = vc.interesting_moments if vc else []
-                if 0 <= beat.moment_ref < len(moments):
-                    moment = moments[beat.moment_ref]
-                    if getattr(moment, "sequence", None) is not None:
-                        from .tools.temporal import action_window
-                        picked = action_window(clip, moment, taken, cut_cap)
-                        if picked is None:
-                            notes.append(f"Beat {beat.index}: full action unavailable within cut limits")
-                            continue
-                        span.tool("select.temporal", clip=clip.clip_id, beat=beat.index,
-                                  kind=moment.sequence.kind, start=picked[0], end=picked[1])
-                    at = float(moment.at)
-                    # Vision's times are approximate. Prefer a screened window
-                    # near the referenced action, not arbitrary high motion.
-                    radius = max(want * 1.5, 4.0)
-                    lo = max(0, at - radius)
-                    hi = min(clip.technical.duration, at + radius)
-                    limits = [(0.0, lo), (hi, clip.technical.duration)]
-                    near = self._anchored_opening(clip, want, at, taken)
-                    if picked is None and screen is not None:
-                        picked = screen(clip, want, taken + limits, purpose,
-                                        include=[near[:3]] if near else None,
-                                        steady=steady)
+                if not 0 <= beat.moment_ref < len(moments):
+                    notes.append(f"Beat {beat.index}: unavailable moment; no unrelated motion substituted")
+                    continue
+                moment = moments[beat.moment_ref]
+                if getattr(moment, "sequence", None) is not None:
+                    from .tools.temporal import action_window
+                    long_shot = (want if ST.long_form(clip_set.canvas,
+                                                      clip_set.target_seconds)
+                                 else None)
+                    # A pacing repair must not silently re-introduce an
+                    # overlong shot or cut away the observed release.
+                    limit = min(ceiling, cut_cap) if cut_cap else ceiling
+                    picked = action_window(clip, moment, taken, limit,
+                                           want=long_shot)
                     if picked is None:
-                        picked = near
+                        notes.append(f"Beat {beat.index}: full action unavailable within cut limits")
+                        continue
+                    span.tool("select.temporal", clip=clip.clip_id, beat=beat.index,
+                              kind=moment.sequence.kind, start=picked[0], end=picked[1])
+                at = float(moment.at)
+                # Vision's times are approximate. Prefer a screened window
+                # near the referenced action, not arbitrary high motion.
+                radius = max(want * 1.5, 4.0)
+                lo = max(0, at - radius)
+                hi = min(clip.technical.duration, at + radius)
+                limits = [(0.0, lo), (hi, clip.technical.duration)]
+                near = self._anchored_opening(clip, want, at, taken)
+                if picked is None and screen is not None:
+                    picked = screen(clip, want, taken + limits, purpose,
+                                    include=[near[:3]] if near else None,
+                                    steady=steady)
+                if picked is None:
+                    picked = near
+                if picked is None:
+                    notes.append(f"Beat {beat.index}: no unused footage near the referenced action")
+                    continue
             # The opening goes to the hook moment when the first cut is on
             # the hook's clip and no revision has rules for the opening -
             # a revision that demands a livelier opening owns that choice.

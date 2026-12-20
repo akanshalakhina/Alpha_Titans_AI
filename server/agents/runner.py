@@ -342,6 +342,7 @@ def _cli() -> int:
     k.add_argument("--job-id", required=True,
                    help="package id; items are <id>-long, <id>-s1 ...")
     k.add_argument("--root")
+    k.add_argument("--run-id", help="unique worker execution ID for the bucket cycle")
     k.add_argument("--shorts", type=int, default=3)
     k.add_argument("--no-long", action="store_true")
     k.add_argument("--only", default="",
@@ -419,6 +420,7 @@ def _cli() -> int:
         rec = run_package(Path(args.src), args.job_id, shorts=args.shorts,
                           long=not args.no_long, base_settings=settings,
                           root=root, max_revisions=args.max_revisions,
+                          run_id=args.run_id,
                           only={s for s in args.only.split(",") if s} or None)
         print()
         print("=" * 70)
@@ -435,6 +437,10 @@ def _cli() -> int:
         if rec.get("posting_plan"):
             print(f"posting plan: {rec['posting_plan']}")
         print("=" * 70)
+        # Under supervision a completed report is success, even if every
+        # video was held. Crashes/non-zero exits must never be delivered.
+        if args.run_id:
+            return 0 if rec.get("run_state") == "complete" else 1
         return 0 if rec.get("done") else 1
 
     if args.cmd == "channel-report":
@@ -455,7 +461,7 @@ def _cli() -> int:
         try:
             hit = distribution.approve(pkg_dir, args.item, args.by,
                                        force=args.force)
-        except (KeyError, PermissionError, FileNotFoundError) as e:
+        except (KeyError, PermissionError, FileNotFoundError, ValueError, RuntimeError) as e:
             print(f"not approved: {e}")
             return 1
         for e in hit:

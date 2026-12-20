@@ -893,3 +893,28 @@ def test_grounded_beats_excludes_unsupported_ones():
     s = Story(beats=[StoryBeat(index=1, clip_id="a", support="vision"),
                      StoryBeat(index=2, clip_id="b", support="none")])
     assert [b.clip_id for b in s.grounded_beats] == ["a"]
+
+
+def test_long_build_can_use_more_than_ten_verified_moments(story_ctx, tracer_span):
+    from agents.story import beat_limit
+    ctx, clips = story_ctx
+    wide = clips.model_copy(update={"target_seconds": 60.0, "orientation": "horizontal",
+                                    "canvas": (1920, 1080)})
+    vision = a_vision(moments=7)
+    rows = [{"role": "develop", "clip_id": cid, "moment_ref": i}
+            for cid in (LIVELY, CALM) for i in range(7)]
+    rows[10]["moment_ref"] = 999
+    rows[11]["moment_ref"] = 0
+    rows[13]["role"] = "ending"
+    prompts = []
+    ctx.llm = story_llm({**GOOD, "beats": rows}, record=prompts)
+    result = run(ctx, tracer_span, wide, a_strategy(), vision).payload
+    assert beat_limit(wide, vision) == 14
+    assert len(result.beats) == 12
+    assert result.beats[-1].role == "ending"
+    assert len({(b.clip_id, b.moment_ref) for b in result.beats}) == 12
+    assert "up to 14 beats" in prompts[0]
+    portrait = wide.model_copy(update={"canvas": (1080, 1920), "orientation": "vertical"})
+    assert beat_limit(portrait, vision) == 10
+    assert beat_limit(wide, None) == 10
+    assert beat_limit(wide, a_vision(moments=2)) == 10

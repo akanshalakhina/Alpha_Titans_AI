@@ -255,6 +255,7 @@ def test_the_expected_path_for_each_run(runs):
             # was left that a re-cut could fix
             reason = e.final.get("error") or ""
             assert ("already tried" in reason
+                    or "revision plateau" in reason
                     or "nothing is left to re-cut" in reason), e.final
     if "replayed" in runs:
         assert runs["replayed"].final["status"] == \

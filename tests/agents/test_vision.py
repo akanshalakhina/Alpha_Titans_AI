@@ -775,6 +775,29 @@ def test_temporal_window_preserves_result_and_respects_rejections():
     assert action_window(clip, event, [], 3) is None
 
 
+def test_long_form_window_widens_around_the_whole_action():
+    # 17 Jul long video: every action came back as a 2.5-3.2s window although
+    # the editor asked for 4.5-5.5s, so 12 beats could only make 22s.
+    from agents.tools.temporal import Strip, event_from, action_window
+    from conftest import make_clip_analysis
+    clip = make_clip_analysis('a.mov', duration=60)
+    strip = Strip(tuple(30 + i / 2 for i in range(12)), b"frames")
+    event = event_from({"part": "blue brick", "contact": 2, "release": 4,
+                        "result": 5, "joined": True}, strip, 60)
+    seq = event.sequence
+    short = action_window(clip, event, [], 6)
+    a, b, _, _ = action_window(clip, event, [], 6, want=5.5)
+    assert round(b - a, 2) == 5.5 > round(short[1] - short[0], 2)
+    assert a <= seq.start and b >= seq.end            # action stays whole
+    assert b - seq.end > seq.start - a                # more hold after it
+    # never longer than the cap, never into used footage
+    a, b, _, _ = action_window(clip, event, [], 4.0, want=5.5)
+    assert round(b - a, 2) == 4.0
+    used = [(seq.end + 0.5, seq.end + 10)]
+    a, b, _, _ = action_window(clip, event, used, 6, want=5.5)
+    assert b <= used[0][0] + 0.001 and a <= seq.start
+
+
 def test_temporal_flat_or_empty_input_does_not_invent_activity():
     from agents.tools.temporal import centres
     assert centres([], [], 20, 3) == []

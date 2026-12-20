@@ -41,6 +41,9 @@ from ..artifacts import (Animation, ClipAnalysisSet, EditPlan, Music,
 from .analysis_tools import read_manifest, run_pipeline_stage
 from .pipeline_bridge import adapter_mod, build_video, extras_mod
 
+# Bump when the cut stage changes what a plain part looks like.
+RENDER_PARTS_VERSION = "parts-v2-center-edges"
+
 
 # ------------------------------------------------------------- compiling
 
@@ -91,12 +94,19 @@ def compile_render_spec(job_id: str, build_dir: str, src_dir: str,
         if not plan.visual_hook or segment.index != 1:
             if segment.detail_move:
                 from . import look_tools as look
-                return content_hash([segment.cache_key(), "frame-safe-v3", plan.canvas,
+                return content_hash([segment.cache_key(), "frame-safe-v4", plan.canvas,
+                                     framing, quality,
                                      look._on("AT_DETAIL_CAMERA"), look._on("AT_ZOOM"),
                                      look._on("AT_CINEMA_LIGHT"), look._on("AT_LOOK")])
-            return segment.cache_key()
+            if plan.canvas[1] > plan.canvas[0] and segment.orientation == "horizontal":
+                return content_hash(["portrait-envelope-v1", segment.cache_key(),
+                                     plan.canvas, framing, quality, "looked at:" in segment.reason])
+            # The quality preset, framing and renderer version change the
+            # pixels too; without them a re-render in the same build folder
+            # reused parts cut under the old settings.
+            return content_hash([RENDER_PARTS_VERSION, segment.cache_key(), quality, framing])
         from ..creative_hook import VERSION
-        return content_hash([VERSION, plan.canvas, plan.visual_hook.model_dump(),
+        return content_hash([VERSION, plan.canvas, framing, quality, plan.visual_hook.model_dump(),
                              [s.cache_key() for s in plan.segments]])
 
     n_cuts = max(len(plan.segments) - 1, 1)
@@ -122,8 +132,9 @@ def compile_render_spec(job_id: str, build_dir: str, src_dir: str,
                 index=s.index, clip_id=s.clip_id, start=s.start, end=s.end,
                 duration=s.duration, caption=s.caption,
                 orientation=s.orientation, cache_key=part_key(s),
-                subject_crop=s.subject_crop, beat_index=s.beat_index,
-                detail_move=s.detail_move,
+                subject_crop=None if framing == "fit" else s.subject_crop,
+                beat_index=s.beat_index,
+                detail_move=None if framing == "fit" else s.detail_move,
                 reason=s.reason or "",
                 overlays=by_segment.get(s.index, []),
             )

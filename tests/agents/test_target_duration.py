@@ -221,3 +221,78 @@ def test_a_shortfall_is_reported_rather_than_filled_from_rejected_footage():
     assert sum(s.duration for s in out) < 60.0
     assert notes and "short of" in notes[0], \
         "saying so beats quietly using footage that was left out"
+
+
+# Regression: a 60s build once became a 6.43s teaser during creative repair.
+@pytest.fixture
+def checked_build():
+    clips = ClipAnalysisSet(
+        clips=[_clip("long.mov", 160.0)], orientation="horizontal",
+        canvas=(1920, 1080), target_seconds=60.0)
+    anchors = [_seg(i, "long.mov", start, start + 5).model_copy(update={"beat_index": i})
+               for i, start in enumerate(range(0, 160, 20), 1)]
+    return clips, anchors
+
+
+def test_long_recovery_counts_every_join_and_keeps_the_reviewed_story(checked_build):
+    clips, anchors = checked_build
+    viewed = []
+
+    def verify(windows):
+        viewed.extend(windows)
+        return [s.model_copy(update={"score": 8.0}) for s in windows]
+
+    result = ST.restore_duration(
+        clips, anchors, target=60, xfade=0.4, cap=6, vision=None,
+        avoid=[("long.mov", 25.0, 37.0)], verify=verify)
+    seconds = ST.total_with_crossfades([s.duration for s in result], 0.4)
+    assert seconds == pytest.approx(60, abs=ST.TOP_UP_MIN)
+    assert ST.duration_issue(60, seconds) is None
+    assert [s.index for s in result] == list(range(1, len(result)+1))
+    assert [s.start for s in result if s.beat_index] == [s.start for s in anchors]
+    assert (result[0].start, result[-1].end) == (anchors[0].start, anchors[-1].end)
+    assert all(a.end <= b.start for a, b in zip(result, result[1:]))
+    assert all(s.end <= 25 or s.start >= 37 for s in viewed)
+    assert 0 < len(viewed) <= 32
+    inspected = {(s.start, s.end) for s in viewed}
+    for s in result:
+        if not s.beat_index:
+            assert (s.start, s.end) in inspected
+            assert s.duration <= 6 and s.score == 8 and not s.caption
+            assert "looked at:" in s.reason
+
+
+def test_invalid_or_unseen_inserts_cannot_fill_the_brief(checked_build):
+    clips, anchors = checked_build
+
+    def invalid(windows):
+        shot = windows[0]
+        return [shot.model_copy(update=values) for values in (
+            {"score": ST.STORY_MIN_LOOK - 0.1},
+            {"score": 9.0, "end": shot.end + 1.0},
+            {"score": 9.0, "clip_id": "other.mov"},
+            {"score": 9.0, "index": len(windows) + 1})]
+
+    for verify in (invalid, None, lambda windows: []):
+        result = ST.restore_duration(clips, anchors, target=60, xfade=0.4,
+                                     cap=6, vision=None, avoid=[], verify=verify)
+        assert result == anchors
+    assert ST.duration_issue(60, 6.43)
+    assert ST.duration_issue(60, 63)
+    assert ST.duration_issue(60, None)
+    assert ST.duration_issue(60, float("nan"))
+    assert ST.duration_issue(60, 58.0) is None
+    assert ST.long_form(clips.canvas, 60)
+    assert not ST.long_form((1080, 1920), 60)
+    assert not ST.long_form(clips.canvas, 30)
+
+
+def test_recovery_cannot_use_previous_inserts_to_multiply_its_budget(checked_build):
+    clips, anchors = checked_build
+    first_step = anchors[1].model_copy(update={"beat_index": None})
+    last_step = anchors[2].model_copy(update={"beat_index": None})
+    full = [anchors[0], first_step, last_step, anchors[-1]]
+    result = ST.restore_duration(
+        clips, full, target=60, xfade=0.4, cap=6, vision=None, avoid=[],
+        verify=lambda _: pytest.fail("insert allowance already exhausted"))
+    assert result == full

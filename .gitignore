@@ -80,7 +80,9 @@ data/channel_videos/
 
 # kept on this computer only, never in the repo:
 # notes, plans, reports, the review PDF, local tool settings, downloaded tools
-docs/
+# (docs/handover/ is the exception: the handover documentation)
+docs/*
+!docs/handover/
 ALPHA_TITANS_CONTEXT.md
 .claude/
 cloudflared.exe
@@ -88,3 +90,6 @@ cloudflared.exe
 
 # competitor research: database and raw yt-dlp records (research/)
 data/research/
+
+# project-local temp (tests, ffmpeg intermediates) kept off C:
+.tmp/

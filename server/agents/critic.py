@@ -64,7 +64,7 @@ class CriticAgent(Agent):
             # on which a typical opening scores 70. This is not creative QA.
             pass_threshold = 65.0
         inputs_hash = self.hash_inputs(
-            path, attempt, pass_threshold,
+            "critic-v2-local-repair", path, attempt, pass_threshold,
             visual.model_dump(mode="json") if visual else None)
 
         technical = self._technical(ctx, span, path, plan, render)
@@ -97,6 +97,14 @@ class CriticAgent(Agent):
                     if not t.passed and t.severity == "blocking"]
         overall = self._overall(creative)
         fixes = self._story_fixes(visual, plan) if overall < pass_threshold else {}
+        # A review can find a concrete flaw at exactly 4/10, or a poorly
+        # visible joint, without failing the hard <4 / 60% obstruction gate.
+        # Only ask for bounded repairs on a failing edit; never change the score.
+        if (overall < pass_threshold and not weak and not blocking and not mismatches
+                and not self._weak_opening(visual) and (plan.target_seconds or 0) >= 60
+                and plan.canvas[0] > plan.canvas[1]):
+            weak = self._repair_candidates(visual, plan)
+
 
         # A blocking technical failure short-circuits: there is no point
         # scoring the hook of a file with corrupt frames.
@@ -107,6 +115,7 @@ class CriticAgent(Agent):
                        + "; ".join(t.check for t in blocking))
         elif (visual is not None and not measurements_only
               and (not visual.reviewed or visual.attempt != attempt or
+                   len(visual.shots) != len(plan.segments) or
                    {s.index for s in visual.shots} != {s.index for s in plan.segments})):
             verdict = "ESCALATE"
             summary = (f"Incomplete visual review: {len(visual.shots)}/"
@@ -508,6 +517,22 @@ class CriticAgent(Agent):
         return [{"index": first.index, "clip_id": first.clip_id,
                  "start": round(first.start, 2), "end": round(first.end, 2),
                  "score": first.score, "blocked": first.blocked}]
+
+    @staticmethod
+    def _repair_candidates(visual, plan):
+        """Rank at most two evidenced interior defects, never an arbitrary shot."""
+        if visual is None or not visual.reviewed:
+            return []
+        from .visual_review import BLOCKED_HEAVY, WEAK_BELOW
+        protected = {1, len(plan.segments)}
+        if plan.visual_hook:
+            protected.update((plan.visual_hook.setup.shot, plan.visual_hook.reveal.shot))
+        candidates = [s for s in visual.shots if s.index not in protected
+                      and (s.score <= WEAK_BELOW or
+                           (s.score < 7 and (s.blocked or 0) >= BLOCKED_HEAVY))]
+        ranked = sorted(candidates, key=lambda s: (s.score, -(s.blocked or 0), s.index))
+        return [{"index": s.index, "clip_id": s.clip_id, "start": s.start,
+                 "end": s.end, "score": s.score} for s in ranked[:2]]
 
     @staticmethod
     def _weak_windows(visual: VisualReview | None) -> list[dict]:

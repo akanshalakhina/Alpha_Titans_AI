@@ -890,10 +890,13 @@ def node_editing_director(state: GraphState) -> dict:
     raw_req = state.get("revision_request")
     request = RevisionRequest(**raw_req) if raw_req else None
     from . import creative_hook as creative
+    from .tools import select_tools as select
+    long_job = (isinstance(clip_art.payload, ClipAnalysisSet) and
+                select.long_form(clip_art.payload.canvas, clip_art.payload.target_seconds))
     reviews = []
     attempt = state.get("attempt", 1)
 
-    def draft(span, request):
+    def draft(span, request, style=None):
         rev = rt.store.next_revision(job_id, "EditPlan")
         if request is not None:
             span.note(f"revision {state.get('revision_count', 0)}: "
@@ -911,7 +914,108 @@ def node_editing_director(state: GraphState) -> dict:
             music=music_art.payload if music_art else None,
             animation=anim_art.payload if anim_art else None,
             transition=trans_art.payload if trans_art else None,
-            caption=cap_art.payload if cap_art else None)
+            caption=cap_art.payload if cap_art else None,
+            **({"style": style} if style else {}))
+
+    def evaluate(span, art):
+        """The same checks a draft gets in the loop below, before rendering."""
+        plan = art.payload
+        if not isinstance(plan, EditPlan):
+            return creative.hold("No edit plan")
+        if plan.preflight_issue:
+            return creative.hold(plan.preflight_issue)
+        issue = (select.duration_issue(clip_art.payload.target_seconds, plan.total_duration)
+                 if long_job else None)
+        if issue:
+            return {**creative.hold(issue), "duration_issue": issue}
+        report = creative.evidence_gate(
+            rt.context(), span, clip_art.payload, plan, {},
+            vision=vision_art.payload if vision_art else None)
+        if report is None:
+            report = creative.review_draft(rt.context(), span, clip_art.payload, plan,
+                                           story_art.payload if story_art else None)
+        return report
+
+    def candidates(span):
+        """Up to three different editorial plans; the strongest valid one wins.
+
+        Each is checked exactly like a single draft (framing, length, the
+        footage evidence, every join, the creative review). A plan that fails
+        a check can still win only if no plan passed, and then it goes
+        through the normal rewrite loop like any other draft.
+        """
+        scored = []
+        for style in creative.candidate_styles():
+            _check_cancelled(job_id)
+            try:
+                art = draft(span, None, style)
+            except (ValueError, RuntimeError) as exc:
+                span.note(f"candidate {style} unavailable: {type(exc).__name__}")
+                continue
+            report = evaluate(span, art)
+            report = {**report, "candidate": style, "plan_id": art.artifact_id,
+                      "attempt": attempt}
+            span.tool("creative.candidate", style=style, decision=report["decision"],
+                      score=report.get("score"), reason=report.get("reason", "")[:200],
+                      shots=len(art.payload.segments),
+                      seconds=round(art.payload.total_duration, 2))
+            rt.log.append(f"candidate {style}: {report['decision']} "
+                          f"{report.get('score') if report.get('score') is not None else 'unscored'}"
+                          f" - {report.get('reason', '')[:120]}")
+            scored.append((art, report))
+        if not scored:
+            return None, None
+        art, report = max(scored, key=lambda pair: creative.candidate_rank(pair[1]))
+        span.tool("creative.candidate_choice", style=report["candidate"],
+                  ranking=[(r["candidate"], r["decision"], r.get("score")) for _, r in scored])
+        rt.log.append(f"candidate chosen: {report['candidate']}")
+        return art, report
+
+    def targeted(span, request):
+        """Repair the rendered plan in place: keep good shots, swap bad ones."""
+        if not (long_job and request is not None and state.get("history")
+                and creative.targeted_request(request)):
+            return None
+        try:
+            previous = _pinned(rt, job_id, "EditPlan", EditPlan,
+                               state["history"][-1].get("edit_plan_id"))
+        except RuntimeError:
+            return None
+        if previous is None or not isinstance(previous.payload, EditPlan):
+            return None
+        started = time.time()
+        before = (span.tokens_in, span.tokens_out, span.usd) if hasattr(span, "tokens_in") else (0, 0, 0.0)
+        try:
+            rebuilt = creative.repair_long(
+                rt.context(), span, previous.payload, clip_art.payload, request,
+                {"issues": []}, vision_art.payload if vision_art else None,
+                agent._cut_cap(rt.context()))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            span.note(f"targeted revision unavailable: {type(exc).__name__}")
+            return None
+        if rebuilt is None:
+            span.tool("revision.targeted", applied=False)
+            return None
+        from .artifacts import Decision, Cost
+        kept = sum(1 for s in rebuilt.segments if any(
+            (s.clip_id, s.start, s.end) == (p.clip_id, p.start, p.end)
+            for p in previous.payload.segments))
+        span.tool("revision.targeted", applied=True, kept=kept,
+                  replaced=len(rebuilt.segments) - kept,
+                  windows=request.constraints.get("replace_windows"))
+        rt.log.append(f"targeted revision: kept {kept} shot(s), "
+                      f"replaced {len(rebuilt.segments) - kept}")
+        rev = rt.store.next_revision(job_id, "EditPlan")
+        cost = Cost(tokens_in=getattr(span, "tokens_in", 0) - before[0],
+                    tokens_out=getattr(span, "tokens_out", 0) - before[1],
+                    usd=getattr(span, "usd", 0.0) - before[2], wall_s=time.time() - started)
+        return agent.wrap(
+            rt.context(), rebuilt, revision=rev, span=span,
+            inputs_hash=agent.hash_inputs("targeted-revision-v1", previous.artifact_id,
+                                          creative.draft_key(rebuilt)),
+            decisions=[Decision(what="Targeted revision", chose=f"kept {kept} shot(s)",
+                                why=request.issue[:240], decided_by="policy",
+                                confidence=0.8)], cost=cost)
 
     def body(span):
         # The Creative Director checks a storyboard, not an encoded video.
@@ -927,10 +1031,15 @@ def node_editing_director(state: GraphState) -> dict:
                 started = time.time()
                 cost_before = (span.tokens_in, span.tokens_out, span.usd) if hasattr(span, "tokens_in") else None
                 _check_cancelled(job_id)
-                short_storyboard = (isinstance(clip_art.payload, ClipAnalysisSet)
+                short_storyboard = (not long_job and isinstance(clip_art.payload, ClipAnalysisSet)
                                     and len(art.payload.segments) <= 12)
                 try:
-                    if round_no == 3:
+                    if long_job:
+                        rebuilt = creative.repair_long(
+                            rt.context(), span, art.payload, clip_art.payload, correction,
+                            reviews[-1], vision_art.payload if vision_art else None,
+                            agent._cut_cap(rt.context()))
+                    elif round_no == 3:
                         repair = (creative.trim_rejected if creative.trim_targets(art.payload, reviews[-1])
                                   else creative.repair_assembly)
                         rebuilt = repair(rt.context(), span, art.payload, clip_art.payload,
@@ -994,13 +1103,37 @@ def node_editing_director(state: GraphState) -> dict:
                     return art
                 else:
                     art = draft(span, correction)
+            elif correction is None and creative.candidate_count() > 1 and \
+                    isinstance(clip_art.payload, ClipAnalysisSet):
+                art, checked_report = candidates(span)
+                if art is None:
+                    art, checked_report = draft(span, correction), None
             else:
-                art = draft(span, correction)
-            if not creative.review_enabled():
+                art = targeted(span, correction) or draft(span, correction)
+            if isinstance(art.payload, EditPlan) and art.payload.preflight_issue:
+                report = creative.hold(art.payload.preflight_issue)
+                report.update(round=round_no, attempt=attempt, plan_id=art.artifact_id)
+                reviews.append(report)
+                span.tool("creative.review", **report)
+                rt.log.append("creative hold: " + report["reason"])
+                return art
+            length_issue = (select.duration_issue(clip_art.payload.target_seconds,
+                                                  art.payload.total_duration) if long_job else None)
+            review_on = creative.review_enabled()
+            if not review_on and not length_issue:
                 return art
             _check_cancelled(job_id)
             key = creative.draft_key(art.payload)
-            if key in seen_drafts:
+            if length_issue:
+                # Never ask a grader to legitimise an excerpt as the full brief.
+                report = creative.hold(length_issue)
+                report["duration_issue"] = length_issue
+                if (review_on and round_no == 1 and len(art.payload.segments) >= 2 and
+                        sum(c.technical.duration for c in clip_art.payload.usable_clips)
+                        >= clip_art.payload.target_seconds - select.TOP_UP_MIN):
+                    report.update(decision="REWRITE", issues=["duration"], replace_shots=[],
+                                  rewrite="Replan the full build around distinct visible steps.")
+            elif key in seen_drafts:
                 report = creative.hold("Rewrite did not change the visible edit")
             elif checked_report is not None:
                 report = dict(checked_report)
@@ -1009,16 +1142,21 @@ def node_editing_director(state: GraphState) -> dict:
                 if isinstance(clip_art.payload, ClipAnalysisSet):
                     report = creative.evidence_gate(
                         rt.context(), span, clip_art.payload, art.payload,
-                        correction.constraints if correction else {})
+                        correction.constraints if correction else {},
+                        vision=vision_art.payload if vision_art else None)
                 if report is None:
                     report = creative.review_draft(
                         rt.context(), span, clip_art.payload, art.payload,
                         story_art.payload if story_art else None)
+            if long_job:
+                report.update(target_seconds=clip_art.payload.target_seconds,
+                              planned_seconds=art.payload.total_duration)
             if report["decision"] == "REWRITE" and round_no >= 2:
                 if (round_no == 3 or not isinstance(clip_art.payload, ClipAnalysisSet)
-                        or not (creative.repair_target(art.payload, report)
-                                or creative.trim_targets(art.payload, report)
-                                or creative.pivot_required(art.payload, report))):
+                        or not (bool(report.get("replace_shots")) if long_job else
+                                (creative.repair_target(art.payload, report)
+                                 or creative.trim_targets(art.payload, report)
+                                 or creative.pivot_required(art.payload, report)))):
                     report["decision"] = "HOLD"
             report.update(round=round_no, attempt=attempt, plan_id=art.artifact_id)
             reviews.append(report)
@@ -1032,6 +1170,7 @@ def node_editing_director(state: GraphState) -> dict:
             correction = creative.rewrite_request(art.payload, report, correction, attempt)
         raise AssertionError("creative review exceeded its revision limit")
 
+    _write_footage_quality(rt, vision_art, clip_art)
     inputs = [clip_art.artifact_id]
     inputs += [a.artifact_id
                for a in (vision_art, strategy_art, story_art, vo_art,
@@ -1066,6 +1205,27 @@ def node_editing_director(state: GraphState) -> dict:
                 rt.log.append(f"creative hold: rendering the best valid draft "
                               f"(review score {best['score']}) for private review only")
     return out
+
+
+def _write_footage_quality(rt, vision_art, clip_art):
+    """Before any cut: what the recording shows, and what it is missing."""
+    if vision_art is None or not isinstance(clip_art.payload, ClipAnalysisSet):
+        return
+    try:
+        import json
+        from .tools import build_state
+        report = build_state.footage_report(vision_art.payload, clip_art.payload)
+        build = Path(rt.job.build_dir)
+        build.mkdir(parents=True, exist_ok=True)
+        (build / "footage_quality.json").write_text(json.dumps(report, indent=2),
+                                                     encoding="utf-8")
+        rt.log.append("footage quality: %d observed step(s), %d complete, %d demo(s)%s" % (
+            report["observed_steps"], report["complete_attachments"],
+            report["demonstrations"],
+            "; " + " ".join(report["recommended_footage"][:2])
+            if report["recommended_footage"] else ""))
+    except (OSError, TypeError, ValueError, AttributeError) as exc:
+        rt.log.append(f"footage quality report skipped: {type(exc).__name__}")
 
 
 def _pinned(rt, job_id: str, kind: str, model, want: str | None):
@@ -1291,6 +1451,16 @@ def node_critic(state: GraphState) -> dict:
             out["error"] = ("the critic re-issued a constraint that was "
                             "already tried and did not resolve the issue")
             return out
+        scores = [h.get("score") for h in history if type(h.get("score")) in (int, float)]
+        if len(scores) >= 2 and scores[-1] <= max(scores[:-1]) + PLATEAU_GAIN:
+            # A revision that did not lift the score is a plateau: another
+            # render would cost time for the same verdict. Keep the best.
+            out["verdict"] = "ESCALATE"
+            out["revision_request"] = None
+            out["status"] = "escalated"
+            out["error"] = ("revision plateau: %.1f after a best of %.1f; the best "
+                            "attempt is kept for review" % (scores[-1], max(scores[:-1])))
+            return out
         tried.append({"key": key, "constraints": request.constraints,
                       "from_attempt": attempt})
         out["revision_request"] = request.model_dump(mode="json")
@@ -1301,6 +1471,9 @@ def node_critic(state: GraphState) -> dict:
 
 
 KEPT_SUFFIX = ".best"
+# A revision must beat the best earlier score by more than this to earn
+# another render.
+PLATEAU_GAIN = 1.0
 
 
 def _best_attempt(history: list[dict]) -> dict | None:

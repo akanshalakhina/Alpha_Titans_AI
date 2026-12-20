@@ -141,6 +141,9 @@ def test_no_approval_reaches_a_held_item(tmp_path):
          "video": str(tmp_path / "v.mp4"), "creative_reviews": [{"decision": "HOLD"}]},
         {"job_id": "p-s1", "kind": "short", "status": "done", "verdict": "PASS",
          "video": str(tmp_path / "s.mp4")}]}
+    (tmp_path / "s.mp4").write_bytes(b"unchanged short")
+    (tmp_path / "v.mp4").write_bytes(b"held long")
+    record["items"][1]["video_sha256"] = distribution.media_digest(tmp_path / "s.mp4")
     # a plan written while the long video was still approved
     old = distribution.build_plan({**record, "items": [
         {**record["items"][0], "verdict": "PASS", "status": "done",
@@ -188,10 +191,15 @@ def test_a_package_retry_reruns_only_the_named_items(tmp_path, monkeypatch):
 
     def run_item(item, *a, **k):
         ran.append((item.job_id, item.pieces))
-        item.status, item.verdict, item.video = "done", "PASS", "s2.mp4"
+        (tmp_path / "s2.mp4").write_bytes(b"retry render")
+        item.status, item.verdict, item.video = "done", "PASS", str(tmp_path / "s2.mp4")
     monkeypatch.setattr(package, "_run_item", run_item)
     rec = package.run_package(tmp_path, "p", llm=Mock(), root=tmp_path,
                               only={"p-s2"}, log=lambda *_: None)
+    for protected in ("p-s1", "p-long", "p-s2"):
+        with pytest.raises(ValueError, match="Cannot retry delivered or held"):
+            package.run_package(tmp_path, "p", llm=Mock(), root=tmp_path,
+                                only={protected}, log=lambda *_: None)
     assert ran == [("p-s2", [piece])], "only the failed item ran, on its own window"
     by = {i["job_id"]: i for i in rec["items"]}
     assert by["p-long"]["video"] == "long.mp4" and by["p-long"]["status"] == "done"

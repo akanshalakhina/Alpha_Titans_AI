@@ -29,11 +29,12 @@ results next to the footage:
 
 WHAT "DONE" MEANS
 -----------------
-`DONE.json` in the day's finished folder is the only record that a day is
-finished, and it is written after the video, so a pass that died half-way
-through an upload leaves the day pending and the next pass does it again.
-The record lives in the bucket rather than on the VM's disk, so a rebuilt
-VM, or a second one, does not make the same video twice. A day that fails
+`DONE.json` closes processing, not editorial approval. A review copy is
+never a publishing decision. `release_counts` separates private drafts,
+held cuts, technical failures and exports awaiting human approval. A pass
+must have its own completed worker receipt and verified exports before the
+first upload. The day marker is written last, so an interrupted upload
+leaves the day pending. A day that fails
 `MAX_ATTEMPTS` times gets `FAILED.json` instead and is left for a person:
 retrying a broken day forever would also block every day after it.
 
@@ -50,9 +51,8 @@ is counted.
 
 ONE PASS AT A TIME
 ------------------
-A video takes minutes to build and cron does not wait. A lock file stops a
-second pass starting while one is running; a lock older than `STALE_S`
-belonging to a process that is gone is cleared.
+A process-scoped OS lock prevents overlapping passes on the same worker.
+The PID file is informational except during a rolling upgrade on Linux.
 
 Storage goes through `gcloud storage`, as the VM guide says (`gsutil` and
 `rsync` misbehave on these paths). On the VM, access is the VM's own
@@ -68,7 +68,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -145,41 +147,48 @@ def job_id_for(day: str) -> str:
 
 
 class Lock:
-    """A pid file. Not fcntl: this also has to run on Windows for tests."""
+    """One cycle per work root. The OS releases the guard if a worker dies.
+
+    The PID file is a human-readable indicator, not proof of ownership.
+    Never signal a process to test the lock on Windows.
+    """
 
     def __init__(self, path: Path):
         self.path = path
 
     def __enter__(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self.path.exists():
-            try:
-                pid = int(self.path.read_text().split()[0])
-            except (ValueError, IndexError, OSError):
-                pid = -1
-            old = time.time() - self.path.stat().st_mtime
-            if _alive(pid) and old < STALE_S:
-                raise SystemExit(f"another pass is running (pid {pid})")
-            self.path.unlink(missing_ok=True)
-        fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.write(fd, f"{os.getpid()} {datetime.now(timezone.utc).isoformat()}"
-                     .encode())
-        os.close(fd)
-        return self
+        from agents.package import _exclusive
+        self.guard = _exclusive(self.path.with_name(f".{self.path.name}.guard"))
+        try:
+            self.guard.__enter__()
+        except RuntimeError as exc:
+            raise SystemExit("another pass is running") from exc
+        try:
+            # Respect a running pre-upgrade cron worker on the Linux VM.
+            if os.name == "posix" and self.path.exists():
+                try:
+                    pid = int(self.path.read_text().split()[0])
+                except (OSError, ValueError, IndexError):
+                    pid = -1
+                if pid > 0 and time.time() - self.path.stat().st_mtime < STALE_S:
+                    try:
+                        os.kill(pid, 0)
+                    except (ProcessLookupError, OverflowError):
+                        pass
+                    else:
+                        raise SystemExit(f"another pass is running (pid {pid})")
+            self.path.write_text(f"{os.getpid()} {datetime.now(timezone.utc).isoformat()}")
+            return self
+        except BaseException:
+            self.guard.__exit__(*sys.exc_info())
+            raise
 
     def __exit__(self, *exc):
-        self.path.unlink(missing_ok=True)
+        try:
+            self.path.unlink(missing_ok=True)
+        finally:
+            self.guard.__exit__(*exc)
         return False
-
-
-def _alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except (OSError, SystemError):
-        return False
-    return True
 
 
 def _attempts_file() -> Path:
@@ -195,7 +204,8 @@ def _attempts() -> dict:
 
 def _save_attempts(a: dict) -> None:
     _attempts_file().parent.mkdir(parents=True, exist_ok=True)
-    _attempts_file().write_text(json.dumps(a, indent=2))
+    from agents.package import _save_json
+    _save_json(_attempts_file(), a)
 
 
 # ------------------------------------------------------------- one day
@@ -288,17 +298,80 @@ def _retries() -> dict:
 
 def _save_retries(r: dict) -> None:
     _retry_file().parent.mkdir(parents=True, exist_ok=True)
-    _retry_file().write_text(json.dumps(r, indent=2))
+    from agents.package import _save_json
+    _save_json(_retry_file(), r)
 
 
-def _record(job: str, day: str, rc: int, items: list[dict], began: float) -> dict:
-    return {"job_id": job, "day": day, "exit_code": rc,
+def _record(job: str, day: str, rc: int, items: list[dict], began: float,
+            run_id: str) -> dict:
+    statuses = ("AWAITING_APPROVAL", "REVIEW_ONLY", "HELD", "FAILED")
+    counts = {state: sum(i.get("release_status") == state for i in items)
+              for state in statuses}
+    return {"job_id": job, "day": day, "exit_code": rc, "run_id": run_id,
+            "release_counts": counts,
             "items": [{k: i.get(k) for k in ("job_id", "kind", "status",
-                                             "verdict", "score", "error")}
+                                             "verdict", "score", "error", "run_id",
+                                             "target_seconds", "rendered_seconds",
+                                             "release_status", "video_sha256", "branded_sha256")}
                       for i in items],
             "minutes": round((time.monotonic() - began) / 60, 1),
             "finished_at": datetime.now(timezone.utc).isoformat(),
             "files": []}
+
+
+def _validate_run(pkg: dict, job: str, run_id: str, only: list[str] | None) -> list[dict]:
+    """Require a complete receipt for exactly this invocation, including retries."""
+    if (not isinstance(pkg, dict) or pkg.get("package_id") != job or
+            pkg.get("run_id") != run_id or pkg.get("run_state") != "complete" or
+            not pkg.get("finished")):
+        raise ValueError("Missing, unfinished or stale package receipt")
+    count = pkg.get("shorts_planned")
+    if type(count) is not int or not 0 <= count <= SHORTS:
+        raise ValueError("Invalid count of planned Shorts")
+    expected = {f"{job}-long": "long"}
+    expected.update({f"{job}-s{i}": "short" for i in range(1, count + 1)})
+    targets = set(only) if only else set(expected)
+    if not targets <= expected.keys() or pkg.get("run_targets") != sorted(targets):
+        raise ValueError("The worker did not run the requested items")
+    items = pkg.get("items")
+    if not isinstance(items, list) or len(items) != len(expected):
+        raise ValueError("Incomplete item list")
+    seen = set()
+    for item in items:
+        name = item.get("job_id") if isinstance(item, dict) else None
+        if (not isinstance(name, str) or name in seen or name not in expected or
+                item.get("kind") != expected[name]):
+            raise ValueError("Unexpected or duplicate item in receipt")
+        seen.add(name)
+        if not item.get("run_id") or (item["run_id"] == run_id) != (name in targets):
+            raise ValueError(f"Incorrect execution ID for {name}")
+        status, verdict = item.get("status"), item.get("verdict")
+        if item.get("video"):
+            if status == "done" and verdict == "PASS":
+                if expected[name] == "long" and name in targets:
+                    # A prior day/worker or a truncated encode must not pass as
+                    # this run's long master. Held and private cuts stay closed.
+                    from agents.tools.select_tools import duration_issue
+                    target = item.get("target_seconds")
+                    issue = duration_issue(target, item.get("rendered_seconds"))
+                    if issue and (type(target) not in (int, float) or not 0 < target < 60):
+                        raise ValueError(f"Invalid master duration for {name}: {issue}")
+                state = "AWAITING_APPROVAL"
+            elif status == "skipped" and not item.get("branded"):
+                state = "REVIEW_ONLY"
+            else:
+                raise ValueError(f"Invalid delivery state for {name}")
+        elif status == "skipped" and verdict == "HOLD":
+            state = "HELD"
+        elif status == "failed" and verdict != "HOLD":
+            state = "FAILED"
+        else:
+            raise ValueError(f"Incomplete result for {name}")
+        if item.get("release_status") != state:
+            raise ValueError(f"Inconsistent release status for {name}")
+    if pkg.get("done") != sum(item["status"] == "done" for item in items):
+        raise ValueError("Incorrect completed item count")
+    return items
 
 
 def build_day(day: str, log=print, only: list[str] | None = None) -> dict:
@@ -308,6 +381,7 @@ def build_day(day: str, log=print, only: list[str] | None = None) -> dict:
     everything already delivered or creatively held is left untouched.
     """
     job = job_id_for(day)
+    run_id = uuid.uuid4().hex
     src = WORK_ROOT / "clean" / day
     src.mkdir(parents=True, exist_ok=True)
     log(f"[{job}] copying {BUCKET}/clean/{day_path(day)}/ -> {src}")
@@ -325,7 +399,8 @@ def build_day(day: str, log=print, only: list[str] | None = None) -> dict:
     _sync_music(log)
     server = Path(__file__).resolve().parents[1]
     cmd = [sys.executable, "-m", "agents.runner", "package", "--src",
-           str(src), "--job-id", job, "--shorts", str(SHORTS)]
+           str(src), "--job-id", job, "--shorts", str(SHORTS),
+           "--run-id", run_id]
     if only:
         cmd += ["--only", ",".join(only)]
     with run_log.open("a", encoding="utf-8") as fh:
@@ -338,39 +413,53 @@ def build_day(day: str, log=print, only: list[str] | None = None) -> dict:
     from agents.runner import job_paths
     _src, pkg_dir = job_paths(job)
     try:
-        pkg = json.loads((pkg_dir / PACKAGE_FILE).read_text("utf-8"))
-    except (OSError, ValueError):
-        pkg = {"items": []}
-    items = pkg.get("items", [])
-    record = _record(job, day, rc, items, began)
-    if not items:
-        raise ItemsFailed(f"[{job}] no video was produced (exit {rc}); "
-                          f"see {run_log}", None, record)
+        if rc != 0:
+            raise ValueError(f"Package worker exited with code {rc}")
+        payload = (pkg_dir / PACKAGE_FILE).read_bytes()
+        pkg = json.loads(payload)
+        items = _validate_run(pkg, job, run_id, only)
+    except (OSError, ValueError, TypeError) as exc:
+        # A prior pass may have left valid-looking files. Never count those
+        # as delivered, even on the final allowed technical retry.
+        record = _record(job, day, rc, [], began, run_id)
+        raise ItemsFailed(f"[{job}] {exc}; see {run_log}", only, record) from exc
+    record = _record(job, day, rc, items, began, run_id)
     delivered, held, failed = _sort(items)
     fresh = [i for i in delivered if not only or i["job_id"] in only]
     dest = f"{BUCKET}/finished/{day_path(day)}/"
+    from agents.distribution import media_digest
     names = []
-    for it in fresh:
-        name = it["job_id"]
-        names.append((it["video"], f"{name}.mp4"))
-        for key, suffix in (("branded", "_branded.mp4"),
-                            ("thumbnail", "_thumb.jpg"),
-                            ("sheet", "_youtube.txt"),
-                            ("growth", "_growth.json"),
-                            ("report", "_footage_report.md"),
+    for item in fresh:
+        name = item["job_id"]
+        names.append((item["video"], f"{name}.mp4", item.get("video_sha256")))
+        if item.get("branded"):
+            names.append((item["branded"], f"{name}_branded.mp4", item.get("branded_sha256")))
+        for key, suffix in (("thumbnail", "_thumb.jpg"), ("sheet", "_youtube.txt"),
+                            ("growth", "_growth.json"), ("report", "_footage_report.md"),
                             ("brief", "_creative_brief.md")):
-            if it.get(key) and Path(it[key]).exists():
-                names.append((it[key], name + suffix))
-    names.append((str(pkg_dir / PACKAGE_FILE), f"{job}_package.json"))
-    plan = pkg_dir / "posting_plan.md"
-    if plan.exists():
-        names.append((str(plan), f"{job}_posting_plan.md"))
-    work = WORK_ROOT / "work" / job          # where the guide says Sachi looks
+            if item.get("release_status") == "REVIEW_ONLY" and key != "thumbnail":
+                continue
+            if item.get(key) and Path(item[key]).is_file():
+                names.append((item[key], name + suffix, None))
+    if pkg.get("posting_plan"):
+        names.append((pkg["posting_plan"], f"{job}_posting_plan.md", pkg.get("posting_plan_sha256")))
+    work = WORK_ROOT / "work" / job
     work.mkdir(parents=True, exist_ok=True)
-    for path, name in names:
-        shutil.copy2(path, work / name)
-        _gs("cp", path, dest + name)
-        record["files"].append(name)
+    # Verify the copies (not just the original paths) before the first upload.
+    # A broken second file must not cause a partial delivery of the first.
+    with tempfile.TemporaryDirectory(dir=work, prefix=".verify-") as tmp:
+        staged = Path(tmp)
+        for path, name, digest in names:
+            shutil.copy2(path, staged / name)
+            if name.endswith((".mp4", "_posting_plan.md")):
+                if not digest or media_digest(staged / name) != digest:
+                    raise ValueError(f"[{job}] changed or unverified output: {name}")
+        manifest_name = f"{job}_package.json"
+        (staged / manifest_name).write_bytes(payload)
+        for name in [entry[1] for entry in names] + [manifest_name]:
+            os.replace(staged / name, work / name)
+            _gs("cp", str(work / name), dest + name)
+            record["files"].append(name)
     if fresh:
         log(f"[{job}] delivered: {len(fresh)} video(s) -> {dest}")
     if failed:
@@ -383,7 +472,9 @@ def build_day(day: str, log=print, only: list[str] | None = None) -> dict:
         raise CreativeHold(f"[{job}] every cut was held by creative review; "
                            f"left for manual review (see {run_log})", record)
     _put_json(record, dest + "DONE.json")            # LAST: the day is closed
-    log(f"[{job}] done: {len(delivered)} video(s) -> {dest}")
+    counts = record["release_counts"]
+    log(f"[{job}] done: {counts['AWAITING_APPROVAL']} awaiting approval, "
+        f"{counts['REVIEW_ONLY']} review only, {counts['HELD']} held -> {dest}")
     return record
 
 
@@ -446,7 +537,7 @@ def main(argv: list[str] | None = None) -> int:
                 failed += 1
                 tries[day] = tries.get(day, 0) + 1
                 record = getattr(exc, "record", None)
-                items = getattr(exc, "failed", None)
+                items = getattr(exc, "failed", None) or retry.get(day)
                 if items:
                     retry[day] = items          # next pass: only these
                 else:

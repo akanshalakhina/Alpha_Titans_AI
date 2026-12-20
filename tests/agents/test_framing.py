@@ -121,3 +121,36 @@ def test_an_unknown_framing_value_falls_back_to_fill():
     import inspect
     src = inspect.getsource(RT.compile_render_spec)
     assert 'framing if framing in ("fill", "fit") else "fill"' in src
+
+
+def test_verified_portrait_frame_preserves_a_subject_against_the_source_edge():
+    from agents.tools import shot_check as SC
+    display, canvas = (1920, 1080), (1080, 1920)
+    row = dict(box=[62, 8, 100, 61], clear=True, clipped=True, blocked=0,
+               blocked_by_frame=[0] * 5, margins_clear=True)
+    width, height, x, y = SC.portrait_crop(display, canvas, row)
+    assert 0 < x < 0.62 * display[0] and x + width == display[0]
+    assert (height, y) == (display[1], 0)
+    assert not any(v % 2 for v in (width, height, x, y))
+    for invalid in (dict(margins_clear=False), dict(blocked=40), dict(clear=False),
+                    dict(box=[0, 0, 100, 100]), dict(box=[20, 10, 80, 80]),
+                    dict(box=[-1, 4, 100, 58]), dict(box=None)):
+        assert SC.portrait_crop(display, canvas, dict(row, **invalid)) is None
+    incomplete = dict(row, clipped=False)
+    del incomplete["margins_clear"]
+    assert SC.portrait_crop(display, canvas, incomplete) is None
+
+
+def test_portrait_framing_and_fit_never_share_a_cached_part(projected):
+    from agents.artifacts import EditPlan, Segment
+    crop = (894, 1080, 1026, 0)
+    shot = Segment(index=1, clip_id="wide.mp4", start=7.8, end=10.3, duration=2.5,
+                   orientation="horizontal", beat_index=1, subject_crop=crop)
+    plan = EditPlan(segments=[shot], canvas=(1080, 1920), total_duration=2.5,
+                    target_seconds=27.0)
+    checked = RT.compile_render_spec("j", "b", "s", plan, framing="fill")
+    fit = RT.compile_render_spec("j", "b", "s", plan, framing="fit")
+    assert checked.segments[0].cache_key != fit.segments[0].cache_key
+    assert projected(checked)["segments"][0]["crop"] == list(crop)
+    assert "crop" not in projected(fit)["segments"][0]
+    assert projected(fit)["segments"][0]["orientation"] == "horizontal"

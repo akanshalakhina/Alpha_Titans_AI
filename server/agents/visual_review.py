@@ -33,6 +33,7 @@ disable visual checking with `AT_VISUAL_REVIEW=0` for motion-only testing.
 from __future__ import annotations
 
 import base64
+import io
 import math
 import os
 import time
@@ -52,8 +53,8 @@ BLOCKED_HEAVY = 40.0    # reported, and counted against model_visible
 MAX_SHOTS = 12          # one request; beyond this the strips get too small
 
 PROMPT = """You are reviewing a finished short video{about}, shot by shot. \
-There are {n} images, one per shot, in order. Each image shows three moments \
-of its shot side by side (start, middle, end), exactly as the viewer sees them.
+There are {n} images, one per shot, in order. Each image shows five moments \
+of its shot, from the first to the last clear of the transitions.
 
 For each shot:
 - "score" 0-10: how clearly the shot shows the main subject (the thing being \
@@ -65,8 +66,10 @@ wall or floor, heavy blur, or the subject cut off.
 screen? Use null when the shot has no caption. A caption marked "hook line" \
 is a teaser for the whole video: true unless it claims something no shot shows.
 - "blocked": the percent (0-100) of the MODEL hidden behind hands, arms or \
-anything else, averaged over the three moments (0 when the whole model is \
+anything else, averaged over all five moments (0 when the whole model is \
 visible, even with hands working on it).
+- "blocked_by_frame": five percentages in order. Look at the actual joint
+or part being fitted, not the area of skin in the frame.
 - "repeat_of": the number of an EARLIER shot in this list that shows \
 essentially the same picture - same view, same state of the model, nothing \
 new happening - or null when this shot shows something new (a different \
@@ -85,7 +88,7 @@ object. Do not judge sound or infer actions not shown.
 The shots and their captions:
 {shots}
 
-Answer with JSON only: {{"shots": [{{"score": 0, "blocked": 0, \
+Answer with JSON only: {{"shots": [{{"score": 0, "blocked": 0, "blocked_by_frame": [0,0,0,0,0], \
 "repeat_of": null, "caption_matches": null, "problem": ""}}, ...], "edit": {{"progression": 8, "pace": 6, "variety": 7, \
 "continuity": 9, "payoff": null}}}} with exactly {n} entries, in order."""
 
@@ -108,11 +111,14 @@ def timeline(plan: EditPlan, xfade: float) -> list[tuple[float, float]]:
     return out
 
 
-def sample_times(at: float, dur: float, xfade: float) -> list[float]:
-    """Three moments inside a shot, clear of the crossfades at both ends."""
+def sample_times(at: float, dur: float, xfade: float, *, first=False, last=False,
+                 detailed=False) -> list[float]:
+    """Sample outside transitions, including the real opening and release."""
     pad = min(xfade, dur / 4)
-    a, b = at + pad, at + dur - pad
-    return [round(a + (b - a) * k, 2) for k in (0.15, 0.5, 0.85)]
+    a = at if first else at + pad
+    b = at + dur if last else at + dur - pad
+    fractions = (0.07, 0.27, 0.5, 0.73, 0.93) if detailed else (0.15, 0.5, 0.85)
+    return [round(a + (b - a) * k, 2) for k in fractions]
 
 
 def parse(raw, n: int) -> list[dict] | None:
@@ -136,17 +142,46 @@ def parse(raw, n: int) -> list[dict] | None:
         cm = r.get("caption_matches")
         bv = r.get("blocked")
         blocked = None
-        if (isinstance(bv, (int, float)) and not isinstance(bv, bool)
-                and math.isfinite(bv)):
-            blocked = max(0.0, min(100.0, float(bv)))
+        if type(bv) is int or (type(bv) is float and math.isfinite(bv)):
+            blocked = float(max(0, min(100, bv)))
         rv = r.get("repeat_of")
         # only an EARLIER shot of the same list can be repeated
         repeat = rv if type(rv) is int and 1 <= rv <= len(out) else None
         out.append({"score": score,
                     "caption_ok": cm if isinstance(cm, bool) else None,
                     "blocked": blocked, "repeat_of": repeat,
+                    "blocked_by_frame": r.get("blocked_by_frame"),
                     "problem": str(r.get("problem") or "")[:120]})
     return out
+
+
+def rendered_join_times(previous, current):
+    """Probe the rendered overlap, not the source in/out points (30 fps)."""
+    prev_start, prev_duration = previous
+    start, duration = current
+    end = prev_start + prev_duration
+    if not (prev_start < start < start + duration and
+            start - 0.001 <= end < start + duration):
+        raise ValueError("invalid rendered join")
+    lead = min(0.12, (start - prev_start) / 2)
+    tail = min(0.12, (start + duration - end) / 2)
+    return [max(0.0, round(t, 3)) for t in
+            (start - lead, start - min(lead, 0.04), (start+end)/2,
+             end + min(tail, 0.04), end + tail)]
+
+
+def _with_join(strip, join):
+    """Attach separate before/during/after evidence to the incoming shot."""
+    from PIL import Image
+    with Image.open(io.BytesIO(strip)) as body, Image.open(io.BytesIO(join)) as edge:
+        if body.width != edge.width:
+            raise ValueError("inconsistent review strip widths")
+        combined = Image.new("RGB", (body.width, body.height + edge.height + 6), "white")
+        combined.paste(body, (0, 0))
+        combined.paste(edge, (0, body.height + 6))
+        result = io.BytesIO()
+        combined.save(result, 'JPEG', quality=90)
+        return result.getvalue()
 
 
 class VisualReviewAgent(Agent):
@@ -162,7 +197,8 @@ class VisualReviewAgent(Agent):
         from .tools import shot_check as SC
 
         started = time.time()
-        inputs_hash = self.hash_inputs(render.video_path, attempt,
+        inspect_joins = os.getenv("AT_RENDERED_JOIN_CHECK", "").lower() in ("1", "true", "on")
+        inputs_hash = self.hash_inputs("occlusion-v3", inspect_joins, render.video_path, attempt,
                                        [s.cache_key() for s in plan.segments])
 
         def finish(review: VisualReview, decisions, cost=None,
@@ -201,18 +237,34 @@ class VisualReviewAgent(Agent):
         canvas = tuple(plan.canvas)
         shots = []
         grades = {}
+        broken_joins = set()
         errors = []
         tokens_in = tokens_out = 0
         usd = 0.0
         for offset in range(0, len(segs), MAX_SHOTS):
             batch = segs[offset:offset + MAX_SHOTS]
             frames, kept = [], []
-            for s, (at, dur) in zip(batch, places[offset:]):
+            for position, (s, (at, dur)) in enumerate(zip(batch, places[offset:]), offset):
                 span.tool("review.strip", shot=s.index, at=round(at, 2))
-                times = sample_times(at, dur, xfade)
+                times = sample_times(at, dur, xfade, first=s.index == 1,
+                                     last=s.index == len(segs), detailed=True)
                 if s.index == 1 and plan.visual_hook and getattr(render, "visual_hook_applied", False):
-                    times = [at + dur * k for k in (0.18, 0.55, 0.72)]
+                    panel_end = max(dur * 0.4, dur - min(xfade, dur / 4))
+                    times = ([at + dur * f for f in (0.08, 0.32)] +
+                             [at + dur*0.4 + (panel_end-dur*0.4)*f for f in (0.1, 0.5, 0.9)])
                 frame = SC.strip_jpeg(render.video_path, times, canvas, True)
+                if inspect_joins and position:
+                    try:
+                        boundary = rendered_join_times(places[position-1], places[position])
+                        span.tool("review.rendered_join", before=segs[position-1].index,
+                                  after=s.index, seconds=boundary)
+                        join = SC.strip_jpeg(render.video_path, boundary, canvas, True)
+                        if not join or not frame:
+                            raise ValueError("missing rendered frames")
+                        frame = _with_join(frame, join)
+                    except (OSError, ValueError):
+                        frame = None
+                        errors.append(f"unreadable rendered join before shot {s.index}")
                 if frame:
                     frames.append(base64.b64encode(frame).decode())
                     kept.append((s, at))
@@ -236,9 +288,16 @@ class VisualReviewAgent(Agent):
                 about=f" about: {about.strip()[:200]}" if about.strip() else "")
             if len(segs) > MAX_SHOTS or plan.total_duration >= 60:
                 prompt = prompt.replace("finished short video", "finished video", 1)
+            if inspect_joins:
+                prompt += ("\nThe TOP row alone is the shot to score. A BOTTOM row, when present, "
+                           "shows the rendered transition INTO this shot: before, midpoint and after. "
+                           "Return an additional join_in field per shot: clean, broken, unclear or "
+                           "none (no lower row). Only flag visible transition defects such as "
+                           "corruption or a jump to an unrelated build. A deliberate teaser, "
+                           "angle change, hard cut, or natural crossfade is not a defect.")
             try:
                 raw, reply = ctx.llm.complete_json(
-                    prompt, max_tokens=1500, prefer=prefer_for("visual_review"),
+                    prompt, max_tokens=2000, prefer=prefer_for("visual_review"),
                     images=frames)
             except Exception as exc:
                 errors.append(f"the vision model failed ({type(exc).__name__})")
@@ -252,13 +311,27 @@ class VisualReviewAgent(Agent):
             if rows is None:
                 errors.append("the vision model's answer could not be read")
                 continue
+            if inspect_joins:
+                answers = raw.get("shots") if isinstance(raw, dict) else raw
+                for (s, _), row, response in zip(kept, rows, answers):
+                    if s.index == segs[0].index:
+                        continue
+                    state = response.get("join_in") if isinstance(response, dict) else None
+                    if state == "broken":
+                        broken_joins.add(s.index)
+                        row["problem"] = "Broken transition into shot. " + row["problem"]
+                    elif state != "clean":
+                        # No edit advice based on guesses, and no pass for missing evidence.
+                        errors.append(f"unverified rendered join before shot {s.index}")
             for (s, at), row in zip(kept, rows):
                 repeat = row["repeat_of"]
                 shots.append(ShotReview(
                     index=s.index, clip_id=s.clip_id, start=s.start, end=s.end,
                     at=round(at, 2), score=row["score"], caption=s.caption,
                     caption_ok=row["caption_ok"] if s.caption else None,
-                    blocked=row["blocked"], problem=row["problem"],
+                    blocked=SC.obstruction(row["blocked"], row["blocked_by_frame"],
+                                           opening=s.index == 1, closing=s.index == len(segs)),
+                    problem=row["problem"],
                     repeat_of=kept[repeat - 1][0].index if repeat else None))
             edit = raw.get("edit") if isinstance(raw, dict) else None
             if isinstance(edit, dict):
@@ -286,7 +359,7 @@ class VisualReviewAgent(Agent):
                    if x.repeat_of is not None and x.index != last]
         weak = [x.index for x in shots if x.score < WEAK_BELOW
                 or (x.blocked is not None and x.blocked >= BLOCKED_WEAK)
-                or x.index in repeats]
+                or x.index in repeats or x.index in broken_joins]
         mean = round(sum(x.score for x in shots) / len(shots), 1)
         off_caption = [x.index for x in shots if x.caption_ok is False]
         hidden = [x.index for x in shots
@@ -305,8 +378,12 @@ class VisualReviewAgent(Agent):
                       if repeats else "")
                    + (f"; caption off on {', '.join(f'#{i}' for i in off_caption)}"
                       if off_caption else ""))
+        if broken_joins:
+            summary += f"; broken joins before shots {sorted(broken_joins)}"
         if missing:
             summary += f"; NOT REVIEWED: {missing}"
+        if inspect_joins and (errors or missing):
+            return not_reviewed("; ".join(errors) or f"missing shots: {missing}", cost)
         for error in errors:
             span.note(error)
         for x in shots:

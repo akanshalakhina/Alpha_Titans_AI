@@ -87,6 +87,9 @@ def save(cache_dir: Path, key: str, row: dict, stats_file: Path) -> bool:
         # landing last means a half-written pair is never treated as a hit
         shutil.copy2(stats_file, stats)
         keep = {k: row[k] for k in MEASURED_FIELDS}
+        # Optional: never force another full decode for an older cache entry.
+        if row.get("center_edges"):
+            keep["center_edges"] = row["center_edges"]
         meta.write_text(json.dumps(keep), encoding="utf-8")
         return True
     except OSError:

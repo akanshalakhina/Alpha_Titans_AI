@@ -16,13 +16,32 @@ from dataclasses import dataclass
 
 from .llm_tools import prefer_for
 
-VERSION = "action-series-v1"
+VERSION = "action-series-v2-placement"
 RATE = 6
 PANEL_COUNT = 12
 MAX_STRIPS = 12
 BATCH = 4
 SPAN = 6.6
 WINDOWED_AFTER = 120.0   # seconds; shorter clips are cheap to decode whole
+
+
+def strip_settings():
+    """(per-clip cap, production total, time budget in s). Defaults keep the
+    original 12 / 24 / 740. Raising them only lets the scan see more of long
+    footage; no acceptance threshold depends on them."""
+    def _int(name, default, lo, hi):
+        try:
+            return max(lo, min(hi, int(os.getenv(name, default))))
+        except ValueError:
+            return default
+    return (_int("AT_TEMPORAL_STRIPS", MAX_STRIPS, 1, 96),
+            _int("AT_TEMPORAL_TOTAL_STRIPS", 24, 1, 192),
+            _int("AT_TEMPORAL_SECONDS", 740, 60, 7200))
+
+
+def strip_budget(n_clips):
+    per_clip, total, _ = strip_settings()
+    return max(1, min(per_clip, total // max(1, n_clips)))
 
 
 def enabled():
@@ -224,6 +243,10 @@ def event_from(row, strip, duration):
     if not 2 <= len(part) <= 60 or screen_problem(part):
         return None
     times = strip.times
+    if (not times or not math.isfinite(duration) or duration <= 0
+            or any(type(t) not in (float, int) or not math.isfinite(t) for t in times)
+            or any(a >= b for a, b in zip(times, times[1:]))):
+        return None
     indices = [row.get(k) for k in ("pickup", "contact", "release", "result")]
     seen = [i for i in indices if i is not None]
     if any(type(i) is not int or not 1 <= i <= len(times) for i in seen):
@@ -323,8 +346,14 @@ def merge(vision_clip, actions, measured, reviewed):
         "temporal_frames": measured, "temporal_strips": reviewed})
 
 
-def action_window(clip, moment, taken, cap=None):
-    """Return the complete action when it fits; never substitute a random busy shot."""
+def action_window(clip, moment, taken, cap=None, want=None):
+    """Return the complete action when it fits; never substitute a random busy shot.
+
+    `want` (long-form only) widens the window to that many seconds around
+    the same action, so the viewer sees the model before the hand comes in
+    and after it lets go. The action itself always stays whole; without
+    `want` the window is just the action, as a Short needs.
+    """
     from . import select_tools as select
     seq = moment.sequence
     if seq is None:
@@ -344,21 +373,29 @@ def action_window(clip, moment, taken, cap=None):
             a, b = seq.motion
     if b-a > maximum or a < 0 or b > duration:
         return None
-    size = min(maximum, max(2.5, b-a))
-    left = max(0.0, min(duration-size, (a+b-size)/2))
-    right = left + size
-    for x, y in sorted(taken or []):
-        if left < y and right > x:
-            if y <= a:
-                left, right = y, y+size
-            elif x >= b:
-                left, right = x-size, x
-            else:
-                return None
-    if (left < -0.001 or right > duration + 0.001 or left > a+0.001 or
-            right < b-0.001 or select._overlaps(left, right, taken or [])):
+    # Find the entire free interval containing the action first. A requested
+    # five-second beat can still be a complete three-second action between
+    # used windows. Never shift into a rejected interval or lose the result.
+    free_start, free_end = 0.0, duration
+    for x, y in taken or []:
+        if y <= a:
+            free_start = max(free_start, y)
+        elif x >= b:
+            free_end = min(free_end, x)
+        else:
+            return None
+    free_start = math.ceil(free_start * 1000 - 1e-8) / 1000
+    free_end = math.floor(free_end * 1000 + 1e-8) / 1000
+    required = max(2.5, b - a)
+    size = min(maximum, free_end - free_start, max(required, float(want or 0)))
+    if size + 1e-8 < required:
         return None
-    left, right = round(max(0.0,left), 3), round(min(right,duration), 3)
+    lead = (size - (b-a)) * (0.35 if want else 0.5)
+    left = round(max(free_start, min(free_end - size, a - lead)), 3)
+    right = round(left + size, 3)
+    if (left > a + 0.001 or right < b - 0.001 or right > free_end or
+            left < free_start or select._overlaps(left, right, taken or [])):
+        return None
     return (left, right, select.window_score(clip, left, right),
             [f"{clip.clip_id}: temporal {seq.kind} for {seq.part} at {left:.2f}-{right:.2f}s"])
 
@@ -430,8 +467,16 @@ def verify_placements(llm, span, proposals, duration):
         if not second or second.sequence.kind != "attachment":
             continue
         if (abs(second.at - first.at) > 1.25 or
-                abs(second.sequence.release - first.sequence.release) > 1.25):
+                abs(second.sequence.release - first.sequence.release) > 1.25 or
+                abs(second.sequence.result - first.sequence.result) > 1.25):
             continue
+        # The verifier labels only contact/release/result. Keep a pickup from
+        # the first observation only if it precedes the verified contact.
+        pickup = first.sequence.pickup
+        if pickup is not None and pickup < second.sequence.contact:
+            sequence = second.sequence.model_copy(update={
+                "pickup": pickup, "start": min(first.sequence.start, second.sequence.start)})
+            second = second.model_copy(update={"sequence": sequence})
         verified.append(second)
     span.tool("temporal.placement_check", proposed=len(proposals), verified=len(verified))
     return verified, cost

@@ -296,6 +296,8 @@ class SearchClient:
 
     def _get_json(self, url: str, headers: dict, data: bytes | None = None
                   ) -> dict:
+        from .spend_guard import check
+        check(url, "web search")
         req = urllib.request.Request(url, data=data, headers=headers,
                                      method="POST" if data else "GET")
         with urllib.request.urlopen(req, timeout=timeout_s()) as r:
