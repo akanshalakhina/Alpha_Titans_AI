@@ -1623,8 +1623,9 @@ class Segment(BaseModel):
         """
         if not isinstance(v, str):
             return ""
-        return " ".join("".join(ch if ch.isprintable() else " "
-                                for ch in v).split())
+        from .tools import brand_safe       # no toy brand names on screen
+        return brand_safe.scrub(" ".join("".join(ch if ch.isprintable() else " "
+                                                 for ch in v).split()))
 
     @field_validator("end")
     @classmethod

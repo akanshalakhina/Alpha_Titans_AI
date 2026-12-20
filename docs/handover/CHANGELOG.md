@@ -16,6 +16,9 @@
 - **Cache invalidation.** Cache keys now include the prompt version, the model identity (`answer_identity`) and the render-parts version.
 - **Critic** (another contributor, 19 Dec). On a failing long edit, it suggests at most two bounded repair shots and escalates when a review covers fewer shots than the plan. Scores are unchanged.
 - **Review calibration harness** (`tools/review_calibration.py`). Compares 144, 270 and 540 px reviews against human labels. Not run yet.
+- **Small-subject re-check** (20 Dec). A shot about to be dropped as hidden, whose model is small in the frame, is judged once more on a crop around the model at 480 px tiles. The drop rules are unchanged. `AT_SMALL_SUBJECT_RECHECK=off` disables it.
+- **Adjustable footage sampling** (20 Dec). `AT_TEMPORAL_STRIPS`, `AT_TEMPORAL_TOTAL_STRIPS` and `AT_TEMPORAL_SECONDS`; the defaults are unchanged.
+- **No brand names in public text** (`tools/brand_safe.py`, 20 Dec). Titles, descriptions, tags, hashtags, posting-plan captions, on-screen captions and brand cards are cleaned of toy and media brand names ("LEGO WeDo 2.0 car" becomes "brick car"; #LEGOBuild becomes #BrickBuild). Prompts may still name products. `AT_BRAND_SAFE=off` disables it; `AT_BRAND_TERMS` adds names.
 
 ### Safety and operations
 

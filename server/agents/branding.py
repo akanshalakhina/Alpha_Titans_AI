@@ -36,8 +36,10 @@ import os
 import subprocess
 from pathlib import Path
 
+from .tools import brand_safe
+
 BRAND = os.environ.get("AT_BRAND") or "ALPHA TITANS"
-TAGLINE = os.environ.get("AT_BRAND_TAGLINE") or "LEGO and robotics builds"
+TAGLINE = os.environ.get("AT_BRAND_TAGLINE") or "Brick and robotics builds"
 CTA_LONG = "Subscribe for more builds"
 CTA_SHORT = "Follow for more builds"
 BG = "0x14181F"          # near-black blue
@@ -122,6 +124,7 @@ def _esc_path(p: str) -> str:
 
 
 def _esc(text: str) -> str:
+    text = brand_safe.scrub(text) or ""      # no toy brand names on screen
     return (text.replace("\\", "").replace(":", " ").replace("'", "")
                 .replace("%", ""))
 

@@ -39,6 +39,8 @@ import datetime as dt
 import json
 from pathlib import Path
 
+from .tools import brand_safe
+
 PLAN_JSON = "posting_plan.json"
 PLAN_MD = "posting_plan.md"
 LONG_TIME = "18:00"
@@ -118,10 +120,11 @@ def build_plan(record: dict, *, start: dt.date | None = None) -> dict:
                 e["caption"] = (f"{series['name']}, part {part} of "
                                 f"{len(shorts)}. Full build on the channel."
                                 f"\n\n{e['caption']}")
-    return {"package_id": record.get("package_id"), "run_id": record.get("run_id"),
-            "time_note": TIME_NOTE,
-            "timezone": TZ, "entries": entries, "series": series,
-            "next_series": _next_series()}
+    return brand_safe.scrub_obj(
+        {"package_id": record.get("package_id"), "run_id": record.get("run_id"),
+         "time_note": TIME_NOTE,
+         "timezone": TZ, "entries": entries, "series": series,
+         "next_series": _next_series()})
 
 
 def _series(longs: list[dict], shorts: list[dict]) -> dict | None:
@@ -152,7 +155,7 @@ def _next_series() -> list[str]:
         if "share them more than the rest:" in t:
             words = [w.strip() for w in t.split(":")[-1].split(",") if w.strip()]
             if words:
-                out.append(f"A series on LEGO {' '.join(words[:2])} builds "
+                out.append(f"A series on {' '.join(words[:2])} builds "
                            f"(the channel's best first weeks share these "
                            f"words; {i.get('evidence', '')})")
         if t.startswith("Make more like"):

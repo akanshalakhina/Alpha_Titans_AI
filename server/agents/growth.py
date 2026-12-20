@@ -34,6 +34,8 @@ import json
 import re
 from pathlib import Path
 
+from .tools import brand_safe
+
 DESCRIPTION_MAX = 5000
 TAGS_MAX_CHARS = 500
 HASHTAGS_MAX = 6
@@ -41,18 +43,18 @@ PACK_FILE = "growth.json"
 SHEET_FILE = "youtube.txt"
 SECTION = "GROWTH PACK"
 
-CHANNEL_LINE = "Alpha Titans: LEGO and robotics builds."
+CHANNEL_LINE = "Alpha Titans: brick and robotics builds."
 QUESTION = "Would you build this? Tell us in the comments."
 
 # (hashtag, words in the material that justify it). Order = priority.
 HASHTAGS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("#LEGO", ("lego", "brick", "bricks")),
-    ("#LEGOTechnic", ("technic",)),
-    ("#LEGORobotics", ("robot", "robots", "robotic", "robotics")),
-    ("#LEGOMOC", ("moc", "custom", "own design")),
+    # no toy brand names in public text (see tools/brand_safe.py)
+    ("#Bricks", ("lego", "brick", "bricks")),
+    ("#Robotics", ("robot", "robots", "robotic", "robotics")),
+    ("#MOC", ("moc", "custom", "own design")),
     ("#Mechanism", ("mechanism", "mechanical", "gear", "gears", "gearbox",
                     "motor", "motorized", "motorised")),
-    ("#LEGOBuild", ("build", "building", "built", "assembly")),
+    ("#BrickBuild", ("build", "building", "built", "assembly")),
 )
 ALWAYS = ("#AlphaTitans",)
 
@@ -200,12 +202,10 @@ def _tags(m: dict, domain: str) -> list[str]:
             continue          # grounded only in material that saw nothing
         if w and w not in stop and w not in hype:
             words.append(w)
-    base = ["lego", "lego build", "alpha titans"]
+    base = ["brick build", "alpha titans"]
     corpus = _corpus(m, domain)
     if "robot" in corpus:
-        base.append("lego robotics")
-    if "technic" in corpus:
-        base.append("lego technic")
+        base.append("robotics build")
     out, used = [], 0
     for tag in list(dict.fromkeys(base + words)):
         cost = len(tag) + (1 if out else 0)
@@ -270,7 +270,7 @@ def build_pack(job_id: str, build_dir, *, vertical: bool,
         body.append(" ".join(sentences))
     body += [CHANNEL_LINE, QUESTION, "", " ".join(hashtags)]
     description = "\n".join(body)[:DESCRIPTION_MAX]
-    return {
+    return brand_safe.scrub_obj({
         "job_id": job_id,
         "format": "short" if vertical else "long",
         "title": title,
@@ -283,7 +283,7 @@ def build_pack(job_id: str, build_dir, *, vertical: bool,
         "hook_options": _hooks(m, title),
         "left_out": left_out,
         "grounded": bool(sentences),
-    }
+    })
 
 
 def sheet_lines(pack: dict) -> list[str]:

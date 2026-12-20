@@ -43,7 +43,7 @@ def test_long_first_then_one_short_a_day_on_every_platform(tmp_path):
     assert {x["date"] for x in e[2:6]} == {"2026-12-12"}
     assert {x["date"] for x in e[6:]} == {"2026-12-13"}
     assert e[0]["file"] == "p-long_b.mp4"              # branded copy wins
-    assert e[0]["tags"] == ["lego"] and e[2]["tags"] == []
+    assert e[0]["tags"] == ["brick"] and e[2]["tags"] == []   # no brand names
     # every Short / Reel carries its cover image
     assert all(x["thumbnail"] for x in e)
     assert "not measured" in plan["time_note"]
@@ -61,7 +61,7 @@ def test_instagram_gets_reels_not_shorts(tmp_path):
     e = D.build_plan(record(tmp_path))["entries"]
     ig = next(x for x in e if x["platform"] == "instagram_reels")
     assert "#Reels" in ig["caption"] and "#Shorts" not in ig["caption"]
-    assert ig["caption"].count("#LEGO") == 1
+    assert ig["caption"].count("#Bricks") == 1 and "LEGO" not in ig["caption"]
 
 
 def test_escalated_video_needs_review_before_approval(tmp_path):

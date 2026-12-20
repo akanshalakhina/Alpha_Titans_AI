@@ -130,7 +130,8 @@ def test_growth_uses_only_what_the_agents_saw(monkeypatch, tmp_path):
     assert "Guess" not in d, "an unsupported point is left out"
     assert "Unknown" not in d, "placeholders are left out"
     assert pack["hashtags"][0] == "#Shorts"
-    assert "#LEGOTechnic" in pack["hashtags"]
+    assert "#Mechanism" in pack["hashtags"]
+    assert not any("LEGO" in h for h in pack["hashtags"]), "no brand names"
     assert "#Mechanism" in pack["hashtags"]          # from "gearbox"
     assert "#LEGORobotics" not in pack["hashtags"], "nothing says robot"
     assert len(pack["hashtags"]) <= growth.HASHTAGS_MAX
