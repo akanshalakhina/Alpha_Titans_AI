@@ -40,7 +40,7 @@ Everything goes under `/opt/alpha_titans/`, where the user can write.
 
 ```bash
 cd /opt/alpha_titans
-git clone https://github.com/akanshalakhina/ContentSystem-Alpha-Titans.git app
+git clone https://github.com/akanshalakhina/Alpha_Titans_AI.git app
 cd app && git checkout dev-2
 python3 -m venv /opt/alpha_titans/.venv           # Ubuntu 24.04 blocks pip --user
 /opt/alpha_titans/.venv/bin/pip install -r requirements.txt
