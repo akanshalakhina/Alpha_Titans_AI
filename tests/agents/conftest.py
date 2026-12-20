@@ -76,6 +76,11 @@ def _no_ambient_model():
                 os.environ[k] = v
 
 @pytest.fixture(autouse=True)
+def _own_music_history(monkeypatch, tmp_path):
+    """Each test starts with no record of tracks earlier tests used."""
+    monkeypatch.setenv("AT_MUSIC_HISTORY", str(tmp_path / "music_history.json"))
+
+@pytest.fixture(autouse=True)
 def _no_channel_insights(monkeypatch):
     """Prompts in tests must not change with the real channel's numbers.
     A test that wants them sets AT_CHANNEL_INSIGHTS itself."""

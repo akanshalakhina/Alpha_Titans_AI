@@ -24,8 +24,13 @@ before each pass, so adding a track means uploading it there.
 
 CHOICE
 ------
-* Which track: rotated by the job id, so consecutive days and the long video
-  and Shorts of one day do not all get the same track.
+* Which track: the one heard longest ago. `music_history.json` (next to the
+  library, so a bucket sync never wipes it) records which tracks each job
+  used; a new job takes tracks that were never used, then the ones whose
+  last use is oldest, so a track does not come back until the rest of its
+  mood has been heard. Ties are broken by the job id. A re-render of the
+  same job keeps its tracks, so two builds of one job stay comparable.
+  An unreadable history falls back to the job-id rotation alone.
 * Long cuts: tracks of the mood are joined with a crossfade until the bed is
   at least as long as the cut, rather than looping one track (a loop restarts
   audibly; a second song does not).
@@ -38,6 +43,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -50,6 +56,7 @@ NEIGHBOURS = {
 }
 XFADE_S = 3.0
 MAX_TRACKS = 4
+HISTORY_JOBS = 200       # jobs remembered; older ones are forgotten
 
 
 def _config():
@@ -96,10 +103,69 @@ def _rotation(tracks: list[Path], job_id: str) -> list[Path]:
     return tracks[k:] + tracks[:k]
 
 
+def history_path(root: Path | None = None) -> Path:
+    """Where the record of used tracks lives: beside the library folder."""
+    override = os.environ.get("AT_MUSIC_HISTORY")
+    if override:
+        return Path(override)
+    return Path(root or _config().MUSIC_DIR).parent / "music_history.json"
+
+
+def load_history(path: Path) -> list[dict]:
+    """[{"job": id, "tracks": [name, ...]}, ...], oldest first. Empty when
+    the file is missing or unreadable: variety is a nicety, never a reason
+    for a build to fail."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        rows = data.get("jobs") if isinstance(data, dict) else None
+        return [r for r in rows or [] if isinstance(r, dict)
+                and isinstance(r.get("job"), str)
+                and isinstance(r.get("tracks"), list)]
+    except Exception:                                       # noqa: BLE001
+        return []
+
+
+def remember(path: Path, job_id: str, tracks: list[Path]) -> None:
+    """Record that `job_id` used `tracks` (replacing its earlier record)."""
+    rows = [r for r in load_history(path) if r["job"] != job_id]
+    rows.append({"job": job_id, "tracks": [t.name for t in tracks]})
+    rows = rows[-HISTORY_JOBS:]
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"jobs": rows}, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _freshest_first(tracks: list[Path], job_id: str,
+                    history: list[dict]) -> list[Path]:
+    """Never-used tracks first, then by how long ago each was last used;
+    the job-id rotation breaks ties so the order is still job-dependent."""
+    last_used = {}
+    for n, row in enumerate(history):
+        for name in row["tracks"]:
+            last_used[name] = n
+    rotated = _rotation(tracks, job_id)
+    rank = {t: i for i, t in enumerate(rotated)}
+    return sorted(rotated, key=lambda t: (last_used.get(t.name, -1), rank[t]))
+
+
 def plan(mood: str, duration: float, job_id: str,
-         root: Path | None = None, *, length=duration_of) -> list[Path]:
+         root: Path | None = None, *, length=duration_of,
+         history: list[dict] | None = None) -> list[Path]:
     """Which tracks to use, in order, to cover `duration` seconds."""
-    order = [t for t in _rotation(candidates(mood, root), job_id)
+    pool = candidates(mood, root)
+    history = history or []
+    mine = next((r for r in reversed(history) if r["job"] == job_id), None)
+    by_name = {t.name: t for t in pool}
+    if mine and mine["tracks"] and all(n in by_name for n in mine["tracks"]):
+        # the same job again: keep its music
+        return [by_name[n] for n in mine["tracks"]]
+    others = [r for r in history if r["job"] != job_id]
+    order = [t for t in _freshest_first(pool, job_id, others)
              if length(t) > 0]
     chosen, covered = [], 0.0
     for t in order[:MAX_TRACKS]:
@@ -115,13 +181,16 @@ def build(mood: str, duration: float, job_id: str, out: Path,
     """One audio file for the cut, from the library. (None, plan) when the
     library has nothing for it or ffmpeg fails."""
     emit = on_line or (lambda _l: None)
-    tracks = plan(mood, duration, job_id, root)
+    record = history_path(root)
+    tracks = plan(mood, duration, job_id, root,
+                  history=load_history(record))
     info = {"provider": "library", "mood": mood,
             "tracks": [t.name for t in tracks]}
     if not tracks:
         info["why"] = "the music library has no track for this mood"
         return None, info
     if len(tracks) == 1:
+        remember(record, job_id, tracks)
         emit(f"music from the library: {tracks[0].name} ({mood})")
         return tracks[0], info
     # join with crossfades: [0][1]acrossfade[a1];[a1][2]acrossfade[a2]...
@@ -144,9 +213,11 @@ def build(mood: str, duration: float, job_id: str, out: Path,
     if r.returncode != 0 or not out.is_file():
         info["why"] = f"joining the tracks failed: {r.stderr.strip()[:200]}"
         return None, info
+    remember(record, job_id, tracks)
     emit(f"music from the library: {' + '.join(t.name for t in tracks)} "
          f"({mood}, crossfaded)")
     return out, info
 
 
-__all__ = ["build", "candidates", "plan", "NEIGHBOURS"]
+__all__ = ["build", "candidates", "plan", "remember", "load_history",
+           "history_path", "NEIGHBOURS"]
