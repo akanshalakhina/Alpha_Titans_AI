@@ -79,6 +79,7 @@ def _no_ambient_model():
 def _own_music_history(monkeypatch, tmp_path):
     """Each test starts with no record of tracks earlier tests used."""
     monkeypatch.setenv("AT_MUSIC_HISTORY", str(tmp_path / "music_history.json"))
+    monkeypatch.setenv("AT_SCORE_HISTORY", str(tmp_path / "score_history.json"))
 
 @pytest.fixture(autouse=True)
 def _no_channel_insights(monkeypatch):
