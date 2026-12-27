@@ -515,10 +515,13 @@ def run_music(job_id: str, spec: RenderSpec, on_line=None,
                 src = Path(read_manifest(str(spec.build_dir)).get("src") or "")
             except Exception:                               # noqa: BLE001
                 src = None
+            # the opening title lands about a quarter second in (it slides
+            # and fades in over 0.35s): the clank marks that moment
+            titled = bool(spec.visual_hook) or question_card(spec)
             track, sfx_plan = _sfx.apply(
                 Path(track), spec.segments, spec.xfade_duration,
                 src if src and str(src) not in ("", ".") else None,
-                on_line=emit)
+                on_line=emit, title_at=0.25 if titled else None)
             plan = {**plan, "sfx": sfx_plan}
             settings["music_source"] = "upload"
             settings["music_file"] = str(track)

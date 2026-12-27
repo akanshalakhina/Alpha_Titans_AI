@@ -49,7 +49,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable
 
-PROVIDERS = ("tavily", "brave", "youtube", "none")
+PROVIDERS = ("tavily", "brave", "youtube", "claude", "none")
 
 DEFAULT_TIMEOUT = 20.0
 DEFAULT_MAX_RESULTS = 8
@@ -99,7 +99,13 @@ def _env(key: str, default=None):
     return v if v not in (None, "") else default
 
 
+def claude_key() -> str | None:
+    return _env("AT_FALLBACK_API_KEY") or _env("ANTHROPIC_API_KEY")
+
+
 def api_key() -> str | None:
+    if provider() == "claude":
+        return claude_key()
     return _env("AT_SEARCH_API_KEY")
 
 
@@ -108,8 +114,15 @@ def provider() -> str:
     if p in PROVIDERS:
         return p
     # A key with no explicit provider means tavily, the only one whose free
-    # tier needs nothing else. No key means no provider, which is supported.
-    return "tavily" if api_key() else "none"
+    # tier needs nothing else. With no search key but a Claude key, Claude's
+    # own web search ($10 per 1,000 searches plus tokens) does the looking.
+    if _env("AT_SEARCH_API_KEY"):
+        return "tavily"
+    return "claude" if claude_key() else "none"
+
+
+CLAUDE_SEARCH_MODEL = "claude-sonnet-5-6"   # finding pages, not judging video
+CLAUDE_SEARCH_USES = 2                      # searches per query, at most
 
 
 def timeout_s() -> float:
@@ -282,6 +295,8 @@ class SearchClient:
                 hits = self._brave(query, limit)
             elif p == "youtube":
                 hits = self._youtube(query, limit)
+            elif p == "claude":
+                hits = self._claude(query, limit)
             else:                                    # pragma: no cover
                 hits = []
             return SearchOutcome(query=query, hits=hits, provider=p,
@@ -326,6 +341,64 @@ class SearchClient:
                      "tavily", r.get("published_date"), r.get("score"))
             if h:
                 out.append(h)
+        return out
+
+    def _claude(self, query: str, limit: int) -> list[SearchHit]:
+        """Claude's server-side web search. Only pages the search actually
+        returned are kept: a URL Claude writes that no search result holds
+        is dropped, so a snippet can never point at an invented page."""
+        body = json.dumps({
+            "model": _env("AT_SEARCH_CLAUDE_MODEL") or CLAUDE_SEARCH_MODEL,
+            "max_tokens": 4000,
+            "output_config": {"effort": "low"},
+            "tools": [{"type": "web_search_20260318", "name": "web_search",
+                       "max_uses": CLAUDE_SEARCH_USES}],
+            "messages": [{"role": "user", "content": (
+                f"Search the web for: {query}\n"
+                f"Return ONLY a JSON array of up to {limit} of the most "
+                "relevant results you found, newest first, each "
+                '{"title": "...", "url": "...", "snippet": "<one or two '
+                'factual sentences from the page>", "published": '
+                '"<YYYY-MM-DD or null>"}. No prose.')}],
+        }).encode()
+        data = self._get_json(
+            (_env("AT_FALLBACK_BASE_URL") or "https://api.anthropic.com").rstrip("/")
+            + "/v1/messages",
+            {"Content-Type": "application/json", "x-api-key": claude_key() or "",
+             "anthropic-version": "2023-06-01",
+             "User-Agent": "alpha-titans/1.0"}, body)
+        if data.get("stop_reason") == "refusal":
+            return []
+        seen, text = {}, ""
+        for block in data.get("content") or []:
+            if block.get("type") == "web_search_tool_result" and \
+                    isinstance(block.get("content"), list):
+                for r in block["content"]:
+                    if r.get("type") == "web_search_result" and r.get("url"):
+                        seen[_clean_url(r["url"]) or r["url"]] = r
+            elif block.get("type") == "text":
+                text += block.get("text") or ""
+        rows = []
+        start, end = text.find("["), text.rfind("]")
+        if start != -1 and end > start:
+            try:
+                rows = json.loads(text[start:end + 1])
+            except json.JSONDecodeError:
+                rows = []
+        out = []
+        for r in rows if isinstance(rows, list) else []:
+            if not isinstance(r, dict):
+                continue
+            url = _clean_url(r.get("url"))
+            if not url or url not in seen:
+                continue
+            h = _hit(r.get("title") or seen[url].get("title"), url,
+                     r.get("snippet"), "claude_web_search",
+                     r.get("published") or seen[url].get("page_age"))
+            if h:
+                out.append(h)
+            if len(out) >= limit:
+                break
         return out
 
     def _brave(self, query: str, limit: int) -> list[SearchHit]:

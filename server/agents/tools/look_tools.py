@@ -45,7 +45,9 @@ TARGET_Y = 118.0        # mean luma we lift dark shots toward (8-bit)
 MAX_LIFT = 0.10         # eq brightness is additive in 0..1 units
 MAX_FACTOR = 3.0
 MIN_FACTOR = 1.5
-MAX_TIMELAPSES = 3
+MAX_TIMELAPSES = 3       # at least this many; a long cut may use one per 4 shots
+CHECKED_MAX_FACTOR = 2.0  # a verified shot is stretched less into unchecked footage
+CROPPED_MAX_FACTOR = 1.5
 MIN_SLOT = 2.5
 RAMP_HOLD = 0.25        # share of a time-lapse shot played at real speed
 
@@ -330,17 +332,35 @@ def timelapse(segs: list[dict], clip_len: dict[str, float],
 
     order = sorted(range(1, len(segs) - 1),
                    key=lambda p: (not in_steady(segs[p]), p % 2 == 0, p))
+    # Rhythm, not one speed for the whole video: simple, repetitive steps
+    # move quickly, everything else plays at real speed. A long cut gets up
+    # to one sped-up shot in four (never neighbours).
+    most = max(MAX_TIMELAPSES, len(segs) // 4)
     taken: set[int] = set()
     for pos in order:
-        if len(out) >= MAX_TIMELAPSES:
+        if len(out) >= most:
             break
         if pos - 1 in taken or pos + 1 in taken:
             continue
         s = segs[pos]
-        if s.get("checked") or s.get("detail_move"):
-            # 13 Dec: a 5.5s close-up the shot check had passed became a 3x
-            # pan over 16.5s of source, mostly an empty table
+        if s.get("detail_move"):
+            # a directed close-up was framed for this window only
             continue
+        cap = MAX_FACTOR
+        if s.get("crop"):
+            # a crop was framed on this window: only a steady stretch, where
+            # the model stays put on the table, and only 1.5x
+            if not in_steady(s):
+                continue
+            cap = CROPPED_MAX_FACTOR
+        if s.get("checked"):
+            # 13 Dec: a 5.5s close-up the shot check had passed became a 3x
+            # pan over 16.5s of source, mostly an empty table. A verified
+            # shot is sped up only inside a steady stretch of assembly, and
+            # at most 2x, so it stays on the same work.
+            if not in_steady(s):
+                continue
+            cap = min(cap, CHECKED_MAX_FACTOR)
         slot = s["end"] - s["start"]
         if slot < MIN_SLOT:
             continue
@@ -350,7 +370,7 @@ def timelapse(segs: list[dict], clip_len: dict[str, float],
             if o is not s and o["clip"] == s["clip"] and o["start"] >= s["end"]:
                 limit = min(limit, o["start"])
         room = max(0.0, limit - 0.1 - s["start"])
-        factor = min(MAX_FACTOR, room / slot)
+        factor = min(cap, room / slot)
         factor = int(factor * 2) / 2.0                     # 1.5, 2.0, 2.5, 3.0
         if factor < MIN_FACTOR:
             continue
@@ -475,7 +495,12 @@ def finish(manifest: dict, *, long_form: bool) -> dict:
             elif 0 < pos and s["index"] not in sped and pos % 4 == 2:
                 kind = "close"                     # a close-up now and then
             # A generic centre zoom must never compete with a directed move.
-            if kind and not s.get("crop") and not s.get("detail_move") and not s.get("checked"):
+            # The reveal is the exception to "checked": a slow 12% push on
+            # the finished model is the payoff the whole video builds to,
+            # and it keeps the centre 89% of a frame the check already saw.
+            reveal_ok = kind == "push"
+            if (kind and not s.get("crop") and not s.get("detail_move")
+                    and (reveal_ok or not s.get("checked"))):
                 s["zoom"] = kind
                 report["zoom"].append({"index": s["index"], "zoom": kind})
     hook = str(manifest.get("hook_text") or "").strip()

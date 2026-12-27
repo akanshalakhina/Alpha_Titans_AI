@@ -447,7 +447,12 @@ def vision_profile() -> dict | None:
 # "off" for none, "all" for every agent, or a comma list of agent names.
 PREFER_CLAUDE_DEFAULT = ("vision", "visual_review", "shot_check",
                          "content_strategy", "story", "editing_director",
-                         "title", "caption", "thumbnail")
+                         "title", "caption", "thumbnail",
+                         # 27 Dec: the rest too, so one model with one taste
+                         # plans the music, graphics, joins and narration
+                         # (Groq stays their fallback)
+                         "music", "animation", "transition", "voiceover",
+                         "research")
 
 
 def prefer_for(agent: str) -> str | None:
@@ -474,7 +479,19 @@ def answer_identity(agent: str) -> list:
     vp = vision_profile()
     return [provider() if api_key() else None, model() if api_key() else None,
             prefer_for(agent), fb["model"] if fb else None,
-            vp["model"] if vp else None, _env("AT_FALLBACK_EFFORT")]
+            vp["model"] if vp else None, _env("AT_FALLBACK_EFFORT"),
+            preferred_effort() if prefer_for(agent) else None]
+
+
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def preferred_effort() -> str:
+    """Effort for agents that ask Claude first (story, edit, reviews...).
+    The plain fallback stays at AT_FALLBACK_EFFORT (low): it stands in for a
+    failed call, it is not where the quality of the video is decided."""
+    raw = (_env("AT_PREFERRED_EFFORT") or "medium").strip().lower()
+    return raw if raw in CLAUDE_EFFORTS else "medium"
 
 
 def claude_fallback() -> dict | None:
@@ -596,8 +613,11 @@ class LLMClient:
                 return self._transport(prompt, max_tokens)
         fb = claude_fallback()
         if prefer == "claude" and fb:
+            # Asked FIRST because the answer decides the video: think more
+            # than a stand-in does (AT_PREFERRED_EFFORT, default medium).
             first = self._complete_live(prompt, max_tokens, images, 2, None,
-                                        json_mode, profile=fb)
+                                        json_mode,
+                                        profile={**fb, "effort": preferred_effort()})
             if not first.error:
                 first.meta = {**(first.meta or {}), "preferred": "claude"}
                 return first
@@ -971,7 +991,8 @@ class LLMClient:
             if profile is not None:
                 body["max_tokens"] = max(max_tokens, FALLBACK_MIN_TOKENS)
                 body["output_config"] = {
-                    "effort": _env("AT_FALLBACK_EFFORT", "low")}
+                    "effort": profile.get("effort")
+                    or _env("AT_FALLBACK_EFFORT", "low")}
         else:
             headers["Authorization"] = f"Bearer {key}"
             path = "/v1/chat/completions"

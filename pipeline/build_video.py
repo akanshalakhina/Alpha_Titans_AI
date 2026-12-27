@@ -441,6 +441,15 @@ def measure_once(src, rate, stats, duration):
     return runs
 
 
+# Clips measured at once. Each decode already uses a few threads, so a
+# handful in parallel fills an 8-core VM without starving it.
+try:
+    MEASURE_JOBS = max(1, int(os.environ.get("AT_MEASURE_JOBS")
+                              or min(3, max(1, (os.cpu_count() or 2) // 2))))
+except ValueError:
+    MEASURE_JOBS = 1
+
+
 def stage_measure(args):
     m = load(args.out)
     vdir = os.path.join(args.out, "measure")
@@ -452,7 +461,10 @@ def stage_measure(args):
     print("Measuring %d clip(s) (%d already done)."
           % (len(todo), len(m["clips"]) - len(todo)))
 
-    for c in todo:
+    def decode(c):
+        """The slow part - one full decode per clip - with no shared state,
+        so several clips decode at once. The numbers are the same as one
+        at a time; only the wall clock changes (16 Jul: 20 min for 6 clips)."""
         src = os.path.join(m["src"], c["name"])
         rate = 10.0 if c["duration"] <= 120 else 5.0
         stats = os.path.join(vdir, c["name"] + ".ydif.txt")
@@ -466,6 +478,17 @@ def stage_measure(args):
                 "-vf", "scale=160:-2,fps=%g,signalstats,metadata=print:file=%s"
                        % (rate, esc_path(stats)), "-f", "null", "-"])
             runs = freeze_runs(src, c["duration"])
+        return rate, stats, runs
+
+    workers = max(1, min(MEASURE_JOBS, len(todo)))
+    if workers > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            decoded = list(pool.map(decode, todo))
+    else:
+        decoded = [decode(c) for c in todo]
+
+    for c, (rate, stats, runs) in zip(todo, decoded):
         series = parse_meta(stats, "signalstats.YDIF")
         vals = [series[i] for i in sorted(series)]
         # Old measurements and the fallback path have only motion. Do not
@@ -1057,9 +1080,12 @@ def stage_cut(args):
         print("No captions.json - opening on \"%s\"%s."
               % (HOOK_TEXT, ' and closing on "%s"' % END_TEXT
                  if len(caps) > 1 else ""))
-    elif len(caps) < len(m["segments"]) or not all(str(c).strip() for c in caps):
-        print("WARNING: captions.json is missing or incomplete - segments will "
-              "render without captions.")
+    elif len(caps) < len(m["segments"]):
+        # Too few entries is a real mismatch. An empty string is not: the
+        # caption plan leaves most shots without words on purpose, and
+        # warning on it filled every log with a false alarm.
+        print("WARNING: captions.json has %d caption(s) for %d segment(s) - "
+              "the rest render without captions." % (len(caps), len(m["segments"])))
     for s, cap in zip(m["segments"], caps + [""] * len(m["segments"])):
         s["caption"] = str(cap).strip()
     save(args.out, m)

@@ -461,6 +461,42 @@ def max_punch_in() -> float:
     return max(1.0, min(1.6, value))
 
 
+# Small subjects: viewers should see the pieces without straining (Ayansh's
+# review of 20 Dec: "too much empty space around the pieces"). Two framing
+# styles only, so consecutive shots do not jitter between sizes: a standard
+# build shot 15% tighter, a detail shot 25% tighter. The whole model box,
+# padded, always stays in frame; nothing is magnified past 1.25x.
+STANDARD_ZOOM, DETAIL_ZOOM = 1.15, 1.25
+STANDARD_BELOW, DETAIL_BELOW = 0.65, 0.45   # model box share of the frame
+
+
+def subject_zoom_on() -> bool:
+    return os.environ.get("AT_SUBJECT_ZOOM", "on").strip().lower() not in (
+        "0", "off", "no", "false")
+
+
+def small_subject_zoom(box) -> float | None:
+    """1.25 for a small model, 1.15 for a medium one, None when it already
+    fills the frame (or the box cannot be trusted)."""
+    if (not isinstance(box, list) or len(box) != 4
+            or any(type(v) not in (int, float) or not 0 <= v <= 100 for v in box)):
+        return None
+    share = max(box[2] - box[0], box[3] - box[1]) / 100
+    if share <= 0.05:
+        return None
+    if share < DETAIL_BELOW:
+        return DETAIL_ZOOM
+    if share < STANDARD_BELOW:
+        return STANDARD_ZOOM
+    return None
+
+
+def small_subject_crop(display, canvas, box):
+    """A same-orientation crop that makes a small model bigger on screen."""
+    zoom = small_subject_zoom(box) if subject_zoom_on() else None
+    return punch_in_crop(display, canvas, box, max_zoom=zoom) if zoom else None
+
+
 def punch_in_crop(display, canvas, box, max_zoom: float | None = None):
     """A same-orientation crop that trims arms at the frame edges.
 
@@ -971,6 +1007,15 @@ def review_selection(ctx, span, clip_set, shots, constraints):
                     and str(row.get("part") or "").lower() not in nearby):
                 move, crop = detail_framing(row, clip.technical.display,
                                             clip_set.canvas, crop)
+        if (clip and crop is None and move is None and row.get("clipped") is not True
+                and row.get("clear") is True and blocked is not None and blocked < 30
+                and i != len(shots) - 1):
+            # A small model gets a standard (15%) or detail (25%) frame. Only
+            # when the model is clearly seen and barely covered: a box read
+            # off a piece being waved about once put a zoom beside the model
+            # (13 Dec). The reveal keeps its own push-in.
+            crop = small_subject_crop(clip.technical.display, clip_set.canvas,
+                                      row.get("box"))
         if clip and (crop or move):
             from .look_tools import guard_framing
             move, crop = guard_framing(clip.technical.display, clip_set.canvas,

@@ -1,5 +1,22 @@
 # Changelog
 
+## 27 December 2026: fixes from the pipeline health report
+
+Driven by `docs/handover/HEALTH_REPORT_2026-12-27.md` (VM runs of 12–16 Dec) and an outside review of a delivered video.
+
+- **Held drafts no longer land in `finished/`.** REVIEW_ONLY cuts go to `review/<yyyy>/<mm>/<dd>/` with `_REVIEW` in the name (26 Oct and 3 Dec had put 5–12 s held clips in `finished/`).
+- **Small subjects framed tighter** (`shot_check.small_subject_crop`). A model filling under 45% of the frame gets a 25% tighter frame, under 65% a 15% tighter one; the padded model box always stays in frame; only for a clear, barely covered model; never the reveal. `AT_SUBJECT_ZOOM=off` disables it.
+- **Opening is never a still.** The visual hook's model grows 7% over its panel (eased, subpixel), the title slides and fades in over ~0.4 s, the answer line ("BATTLE MECH?") is ~15% larger, and a mechanical clank sounds as the title lands.
+- **Variable speed.** Verified shots inside a steady stretch of assembly may now be time-lapsed (at most 2x, 1.5x when cropped); a long cut may use one sped-up shot in four instead of three in total. Before, almost every shot of a story job was "checked" and so never sped up.
+- **Reveal push-in restored** on a checked final shot (12% centre push).
+- **Music follows the video.** The Claude composer is told each shot's role (hook, build, milestone, reveal) and time-lapses, gets a tempo hint from the shot lengths, and the score is reshaped so the reveal always starts its own, loudest part.
+- **Unreadable visual reviews retried on Claude** once, so the critic does not pass a video nobody looked at.
+- **Captions warning** fires only for a real count mismatch, not for shots left without words on purpose.
+- **Claude first for every planning agent.** Music, animation, transition, voiceover and research now ask Claude first too (Groq stays their fallback). `AT_PREFER_CLAUDE=off` reverts to the old routing.
+- **Claude thinks more where it decides the video.** Claude-first calls run at `medium` effort (`AT_PREFERRED_EFFORT`); the plain fallback stays `low`.
+- **Research works without a search key.** With only a Claude key, research uses Claude's web search (Sonnet 5.6, at most 2 searches per query, $10 per 1,000 searches). Only URLs the search actually returned are kept.
+- **Faster measuring.** Clips are measured in parallel (`AT_MEASURE_JOBS`, default up to 3); results are identical.
+
 ## Handover: 19 December 2026 (this branch)
 
 ### Editing engine upgrade

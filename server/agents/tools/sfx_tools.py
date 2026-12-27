@@ -19,6 +19,9 @@ WHERE EACH SOUND GOES, AND WHY THERE
             none: a click laid where nothing snapped would be a lie.
 * reveal  - one low hit at the start of the last shot, which the Story
             makes the payoff. A Short is too short for more than one.
+* title   - a short mechanical clank-and-servo as the opening title lands
+            (when the cut opens on a title), so the question arrives with a
+            sound instead of appearing silently.
 
 The sounds are drawn in code (numpy), never downloaded, so there is no
 licence question and the same cut always gets the same sounds.
@@ -111,6 +114,23 @@ def reveal(dur: float = 1.2) -> np.ndarray:
     return (body + crack) * 0.9
 
 
+def mech(dur: float = 0.55) -> np.ndarray:
+    """A metal clank (two inharmonic partials, fast decay) followed by a
+    short servo whirr: reads as 'machine' without being loud."""
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+    clank = (np.sin(2 * np.pi * 820 * t) + 0.6 * np.sin(2 * np.pi * 1370 * t)
+             + 0.35 * np.sin(2 * np.pi * 2210 * t)) * np.exp(-t / 0.045)
+    rng = np.random.default_rng(11)
+    hit = rng.standard_normal(n) * np.exp(-t / 0.008) * 0.4
+    servo_t = np.clip(t - 0.08, 0, None)
+    freq = 180 + 260 * np.clip(servo_t / 0.35, 0, 1)
+    servo = (np.sign(np.sin(2 * np.pi * np.cumsum(freq) / SR)) * 0.12
+             * np.where(t > 0.08, 1, 0) * np.exp(-servo_t / 0.25))
+    out = clank * 0.45 + hit + servo
+    return out / (np.abs(out).max() or 1.0) * 0.7
+
+
 # ------------------------------------------------------------ where they go
 
 def transients(clip: Path, start: float, end: float, *, most: int) -> list[float]:
@@ -156,7 +176,8 @@ def transients(clip: Path, start: float, end: float, *, most: int) -> list[float
     return sorted(start + t for t in picked)
 
 
-def plan(segments, xfade: float, src_dir: Path | None) -> dict:
+def plan(segments, xfade: float, src_dir: Path | None,
+         title_at: float | None = None) -> dict:
     """Every effect and its time in the finished cut.
 
     `segments` need clip_id, start, end and duration (the render spec's).
@@ -196,8 +217,14 @@ def plan(segments, xfade: float, src_dir: Path | None) -> dict:
     # a whoosh right on the reveal would blur it; the hit wins
     if reveal_at is not None:
         whooshes = [w for w in whooshes if abs(w - reveal_at) > 0.6]
+    title = (round(title_at, 3) if title_at is not None
+             and 0 <= title_at < total - 0.3 else None)
+    if title is not None:
+        whooshes = [w for w in whooshes if abs(w - title) > 0.5]
+        clicks = [c for c in clicks if abs(c - title) > 0.3]
     return {"total": round(total, 3), "whoosh": whooshes, "click": clicks,
-            "click_from": [w for _, w in pairs], "reveal": reveal_at}
+            "click_from": [w for _, w in pairs][:len(clicks)], "reveal": reveal_at,
+            "title": title}
 
 
 # ------------------------------------------------------------------- mixing
@@ -218,6 +245,8 @@ def render(events: dict) -> np.ndarray:
         put(click(seed=n), c, 0.8)
     if events.get("reveal") is not None:
         put(reveal(), events["reveal"], 1.0)
+    if events.get("title") is not None:
+        put(mech(), events["title"], 0.9)
     return buf[: int(total * SR)]
 
 
@@ -236,7 +265,7 @@ def mix(score: Path, events: dict, out: Path) -> Path | None:
     """The score with the effects laid over it, as a new wav. None on any
     failure, so the caller keeps the plain score."""
     if not (events.get("whoosh") or events.get("click")
-            or events.get("reveal") is not None):
+            or events.get("reveal") is not None or events.get("title") is not None):
         return None
     fx = write_wav(out.with_name(out.stem + "_fx_only.wav"), render(events))
     gain = 10 ** (SFX_GAIN_DB / 20)
@@ -256,14 +285,14 @@ def mix(score: Path, events: dict, out: Path) -> Path | None:
 
 
 def apply(score: Path, segments, xfade: float, src_dir: Path | None,
-          on_line=None) -> tuple[Path, dict]:
+          on_line=None, title_at: float | None = None) -> tuple[Path, dict]:
     """Lay the effects over `score`. Returns the file to use and the plan.
     The plain score comes back whenever the layer is off or fails."""
     say = on_line or (lambda _l: None)
     if not enabled():
         return score, {"sfx": "off"}
     try:
-        events = plan(segments, xfade, src_dir)
+        events = plan(segments, xfade, src_dir, title_at)
         out = mix(score, events, Path(score).with_name(
             Path(score).stem + "_sfx.wav"))
     except Exception as exc:                                # noqa: BLE001
@@ -277,5 +306,6 @@ def apply(score: Path, segments, xfade: float, src_dir: Path | None,
         f"({events['click_from'].count('audio')} heard in the footage, "
         f"{events['click_from'].count('caption')} from build captions), "
         f"reveal hit "
-        f"{'at %.2fs' % events['reveal'] if events['reveal'] is not None else 'none'}")
+        f"{'at %.2fs' % events['reveal'] if events['reveal'] is not None else 'none'}"
+        + (f", title clank at {events['title']:.2f}s" if events.get("title") is not None else ""))
     return out, {"sfx": "mixed", **events}

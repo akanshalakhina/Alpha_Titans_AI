@@ -294,3 +294,38 @@ def test_guarded_camera_filter_renders_edge_detail():
     cmd = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=1",
            "-vf", L.focus_filter(move, 30), "-f", "null", "-"]
     subprocess.run(cmd, timeout=30, check=True, capture_output=True)
+
+
+def test_checked_shots_speed_up_only_inside_steady_assembly_and_gently():
+    segs = [seg(1, 0, 4), seg(2, 10, 14), seg(3, 40, 44), seg(4, 70, 74),
+            seg(5, 90, 94)]
+    for s in segs:
+        s["checked"] = True
+    assert L.timelapse(segs, {"a.mov": 200.0}) == {}          # no steady stretch
+    steady = {"a.mov": [(5.0, 30.0), (60.0, 80.0)]}
+    tl = L.timelapse(segs, {"a.mov": 200.0}, steady)
+    assert tl and all(f <= L.CHECKED_MAX_FACTOR for _, f in tl.values())
+    assert 3 not in tl                                         # not in a stretch
+    segs[1]["crop"] = [1600, 900, 100, 100]
+    tl = L.timelapse(segs, {"a.mov": 200.0}, steady)
+    assert tl[2][1] <= L.CROPPED_MAX_FACTOR
+
+
+def test_a_long_cut_gets_more_than_three_sped_up_shots():
+    segs = [seg(i, i * 20, i * 20 + 4) for i in range(1, 22)]
+    tl = L.timelapse(segs, {"a.mov": 1000.0})
+    assert len(tl) == 5
+    picked = sorted(tl)
+    assert all(b - a > 1 for a, b in zip(picked, picked[1:]))  # never neighbours
+
+
+def test_the_checked_reveal_still_gets_its_push_in(monkeypatch):
+    monkeypatch.setenv("AT_LOOK", "off")
+    monkeypatch.setenv("AT_GLIMPSE", "off")
+    segs = [seg(1, 0, 4), seg(2, 10, 14), seg(3, 40, 44)]
+    for s in segs:
+        s["checked"] = True
+    m = {"src": "", "clips": [{"name": "a.mov", "duration": 100.0}], "segments": segs}
+    L.finish(m, long_form=True)
+    assert segs[-1].get("zoom") == "push"
+    assert segs[1].get("zoom") is None

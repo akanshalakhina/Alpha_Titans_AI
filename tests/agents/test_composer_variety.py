@@ -134,3 +134,56 @@ def test_request_tells_claude_the_recent_scores_and_records_this_one(monkeypatch
     assert "112 BPM, marimba" not in seen["prompt"]
     assert got.lead != "flute" and got.pad != "organ"
     assert [r["job"] for r in C.load_history()] == ["yesterday", "today"]
+
+
+# ------------------------------------------------- music follows the video
+
+def _spec(captions, durations, job="j"):
+    segs = [SimpleNamespace(index=i + 1, reason=f"step {i + 1}", caption=c,
+                            beat_index=None, duration=d)
+            for i, (c, d) in enumerate(zip(captions, durations))]
+    return SimpleNamespace(job_id=job, segments=segs, build_dir="does-not-exist")
+
+
+def test_roles_mark_the_hook_milestones_and_reveal():
+    spec = _spec(["", "", "Arms on", "", ""], [3, 3, 3, 3, 4])
+    assert C.shot_roles(spec) == ["hook", "build", "milestone", "build", "reveal"]
+
+
+def test_tempo_hint_follows_shot_length():
+    assert C.suggested_bpm([2.0] * 5) == 120
+    assert C.suggested_bpm([1.0] * 5) == 140          # capped
+    assert C.suggested_bpm([5.0] * 5) == 84           # floor
+    assert C.suggested_bpm([]) == 110
+
+
+def test_the_reveal_always_gets_its_own_loudest_part():
+    raw = song().model_dump()
+    raw["parts"] = [raw["parts"][0] | {"energy": 5}]       # one part, already loud
+    s = C.validate(raw, 1)
+    shaped = C.shape_to_video(s, ["hook", "build", "milestone", "reveal"])
+    assert [p.shot for p in shaped.parts] == [1, 4]
+    assert shaped.parts[-1].energy == 5 and shaped.parts[0].energy <= 4
+    assert shaped.parts[-1].kick == [0, 2, 4, 6]
+    # already shaped: unchanged apart from the energy rule
+    again = C.shape_to_video(shaped, ["hook", "build", "milestone", "reveal"])
+    assert [p.shot for p in again.parts] == [1, 4]
+
+
+def test_the_prompt_carries_roles_and_the_tempo_hint(monkeypatch, tmp_path):
+    monkeypatch.setenv("AT_SCORE_HISTORY", str(tmp_path / "h.json"))
+    seen = {}
+
+    class LLM:
+        def compose_json(self, prompt):
+            seen["prompt"] = prompt
+            return song().model_dump(), SimpleNamespace(tokens_in=1, tokens_out=1, usd=0.0)
+
+    music = SimpleNamespace(sonic_direction="x", mood="bright", instrumentation=[],
+                            energy_arc="rise", avoid=[])
+    spec = _spec(["", "Core joined", ""], [2.0, 2.0, 2.0])
+    got, _ = C.request(LLM(), spec, music, [2.0, 4.0], lambda _l: None,
+                       SimpleNamespace(llm=lambda *a: None))
+    assert '"role": "reveal"' in seen["prompt"] and '"role": "milestone"' in seen["prompt"]
+    assert "Tempo near 120" in seen["prompt"]
+    assert got.parts[-1].shot == 3 and got.parts[-1].energy == 5

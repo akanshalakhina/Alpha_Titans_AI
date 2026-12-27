@@ -30,7 +30,10 @@ results next to the footage:
 WHAT "DONE" MEANS
 -----------------
 `DONE.json` closes processing, not editorial approval. A review copy is
-never a publishing decision. `release_counts` separates private drafts,
+never a publishing decision, and it never sits in `finished/`: a cut the
+critic or the Creative Director did not pass (REVIEW_ONLY) goes to
+`review/<yyyy>/<mm>/<dd>/` with `_REVIEW` in its name, so nobody mistakes a
+5-second held draft in `finished/` for a finished video. `release_counts` separates private drafts,
 held cuts, technical failures and exports awaiting human approval. A pass
 must have its own completed worker receipt and verified exports before the
 first upload. The day marker is written last, so an interrupted upload
@@ -427,41 +430,49 @@ def build_day(day: str, log=print, only: list[str] | None = None) -> dict:
     delivered, held, failed = _sort(items)
     fresh = [i for i in delivered if not only or i["job_id"] in only]
     dest = f"{BUCKET}/finished/{day_path(day)}/"
+    review = f"{BUCKET}/review/{day_path(day)}/"
     from agents.distribution import media_digest
-    names = []
+    names = []                          # (local path, bucket name, digest, folder)
     for item in fresh:
-        name = item["job_id"]
-        names.append((item["video"], f"{name}.mp4", item.get("video_sha256")))
+        held_back = item.get("release_status") == "REVIEW_ONLY"
+        folder = review if held_back else dest
+        name = item["job_id"] + ("_REVIEW" if held_back else "")
+        names.append((item["video"], f"{name}.mp4", item.get("video_sha256"), folder))
         if item.get("branded"):
-            names.append((item["branded"], f"{name}_branded.mp4", item.get("branded_sha256")))
+            names.append((item["branded"], f"{name}_branded.mp4",
+                          item.get("branded_sha256"), folder))
         for key, suffix in (("thumbnail", "_thumb.jpg"), ("sheet", "_youtube.txt"),
                             ("growth", "_growth.json"), ("report", "_footage_report.md"),
                             ("brief", "_creative_brief.md")):
-            if item.get("release_status") == "REVIEW_ONLY" and key != "thumbnail":
+            if held_back and key not in ("thumbnail", "report", "brief"):
                 continue
             if item.get(key) and Path(item[key]).is_file():
-                names.append((item[key], name + suffix, None))
+                names.append((item[key], name + suffix, None, folder))
     if pkg.get("posting_plan"):
-        names.append((pkg["posting_plan"], f"{job}_posting_plan.md", pkg.get("posting_plan_sha256")))
+        names.append((pkg["posting_plan"], f"{job}_posting_plan.md",
+                      pkg.get("posting_plan_sha256"), dest))
     work = WORK_ROOT / "work" / job
     work.mkdir(parents=True, exist_ok=True)
     # Verify the copies (not just the original paths) before the first upload.
     # A broken second file must not cause a partial delivery of the first.
     with tempfile.TemporaryDirectory(dir=work, prefix=".verify-") as tmp:
         staged = Path(tmp)
-        for path, name, digest in names:
+        for path, name, digest, _folder in names:
             shutil.copy2(path, staged / name)
             if name.endswith((".mp4", "_posting_plan.md")):
                 if not digest or media_digest(staged / name) != digest:
                     raise ValueError(f"[{job}] changed or unverified output: {name}")
         manifest_name = f"{job}_package.json"
         (staged / manifest_name).write_bytes(payload)
-        for name in [entry[1] for entry in names] + [manifest_name]:
+        for name, folder in [(e[1], e[3]) for e in names] + [(manifest_name, dest)]:
             os.replace(staged / name, work / name)
-            _gs("cp", str(work / name), dest + name)
-            record["files"].append(name)
-    if fresh:
-        log(f"[{job}] delivered: {len(fresh)} video(s) -> {dest}")
+            _gs("cp", str(work / name), folder + name)
+            record["files"].append(name if folder == dest else "review/" + name)
+    approved = [i for i in fresh if i.get("release_status") != "REVIEW_ONLY"]
+    if approved:
+        log(f"[{job}] delivered: {len(approved)} video(s) -> {dest}")
+    if len(approved) < len(fresh):
+        log(f"[{job}] held for review: {len(fresh) - len(approved)} draft(s) -> {review}")
     if failed:
         raise ItemsFailed(f"[{job}] {len(failed)} item(s) failed: "
                           + ", ".join(i["job_id"] for i in failed)

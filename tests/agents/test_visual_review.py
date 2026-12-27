@@ -284,3 +284,17 @@ def test_a_weak_shot_is_recut_from_another_moment_and_then_passes(
     honest = [d for d in plans[1].decisions
               if d.what == "Revision constraint UNMET" and "re-used" in d.chose]
     assert not again or honest, "a rejected moment came back unreported"
+
+
+def test_an_unreadable_review_is_retried_on_claude_only_when_it_can_help(monkeypatch):
+    from types import SimpleNamespace
+    from agents import visual_review as VR
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("AT_FALLBACK_API_KEY", raising=False)
+    assert not VR._claude_retry_ok(SimpleNamespace(meta={}))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("AT_LLM_PROVIDER", "openai")
+    assert VR._claude_retry_ok(SimpleNamespace(meta={}))
+    assert VR._claude_retry_ok(None)
+    assert not VR._claude_retry_ok(SimpleNamespace(meta={"preferred": "claude"}))
+    assert not VR._claude_retry_ok(SimpleNamespace(meta={"fallback_from": "503"}))

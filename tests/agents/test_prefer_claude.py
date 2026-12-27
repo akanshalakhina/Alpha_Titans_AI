@@ -36,7 +36,21 @@ def test_the_quality_agents_prefer_claude_by_default(monkeypatch):
     for a in ("vision", "visual_review", "editing_director", "story",
               "title", "thumbnail"):
         assert prefer_for(a) == "claude", a
-    assert prefer_for("music") is None
+    # 27 Dec: every planning agent asks Claude first; clip_analysis and
+    # rendering make no model call that decides the video
+    for a in ("music", "animation", "transition", "voiceover", "research"):
+        assert prefer_for(a) == "claude", a
+    assert prefer_for("rendering") is None
+
+
+def test_claude_first_agents_think_more_than_the_fallback(monkeypatch):
+    from agents.tools import llm_tools as L
+    monkeypatch.delenv("AT_PREFERRED_EFFORT", raising=False)
+    assert L.preferred_effort() == "medium"
+    monkeypatch.setenv("AT_PREFERRED_EFFORT", "high")
+    assert L.preferred_effort() == "high"
+    monkeypatch.setenv("AT_PREFERRED_EFFORT", "silly")
+    assert L.preferred_effort() == "medium"
 
 
 @pytest.mark.parametrize("setting,agent,want", [

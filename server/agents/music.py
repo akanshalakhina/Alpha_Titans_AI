@@ -59,6 +59,7 @@ from pathlib import Path
 from .artifacts import (Artifact, ClipAnalysisSet, ContentStrategy, Cost,
                         Decision, Music, MusicSection, Story, Voiceover)
 from .base import Agent, AgentContext
+from .tools.llm_tools import prefer_for
 from .tools.untrusted import fenced
 from .trace import TraceSpan
 
@@ -263,7 +264,8 @@ class MusicAgent(Agent):
         span.tool("llm.complete_json", purpose="music",
                   beats=len(story.beats) if st_ok else 0,
                   narration=vo_ok, prompt_chars=len(prompt))
-        raw, reply = ctx.llm.complete_json(prompt, max_tokens=1600)
+        raw, reply = ctx.llm.complete_json(prompt, max_tokens=1600,
+                                           prefer=prefer_for("music"))
         cost = Cost(tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
                     usd=reply.usd, wall_s=round(time.time() - started, 2))
         span.llm(reply.tokens_in, reply.tokens_out, reply.usd)

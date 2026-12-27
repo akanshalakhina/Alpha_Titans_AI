@@ -184,6 +184,16 @@ def _with_join(strip, join):
         return result.getvalue()
 
 
+
+def _claude_retry_ok(reply) -> bool:
+    """Whether an unreadable answer is worth one more try on Claude: a key
+    is set and this answer did not already come from Claude."""
+    from .tools.llm_tools import claude_fallback
+    meta = (getattr(reply, "meta", None) or {}) if reply is not None else {}
+    return bool(claude_fallback()) and meta.get("preferred") != "claude" \
+        and not meta.get("fallback_from")
+
+
 class VisualReviewAgent(Agent):
     id = "visual_review"
     produces = "VisualReview"
@@ -308,6 +318,21 @@ class VisualReviewAgent(Agent):
                 tokens_out += reply.tokens_out
                 usd += reply.usd
             rows = parse(raw, len(kept))
+            if rows is None and _claude_retry_ok(reply):
+                # An unreadable answer is not a review. Ask Claude once
+                # before giving up: a critic that "passes" a video nobody
+                # looked at is worse than a slower review.
+                try:
+                    raw, reply = ctx.llm.complete_json(
+                        prompt, max_tokens=2000, prefer="claude", images=frames)
+                except Exception:                       # noqa: BLE001
+                    raw, reply = None, None
+                if reply is not None:
+                    span.llm(reply.tokens_in, reply.tokens_out, reply.usd)
+                    tokens_in += reply.tokens_in
+                    tokens_out += reply.tokens_out
+                    usd += reply.usd
+                rows = parse(raw, len(kept))
             if rows is None:
                 errors.append("the vision model's answer could not be read")
                 continue

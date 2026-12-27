@@ -262,8 +262,9 @@ def _panel_image(panel, canvas, path):
         draw.line(coords, fill=(10, 17, 31, opacity))
     y = round((130 if portrait else 332) * unit)
     for accent, text in enumerate((panel.upper, panel.lower)):
-        size = int((190 if accent else 107) * unit)
-        max_width = round(w * (0.82 if portrait else 0.36))
+        # the answer line (e.g. BATTLE MECH?) leads: ~15% larger than before
+        size = int((218 if accent else 107) * unit)
+        max_width = round(w * (0.82 if portrait else (0.40 if accent else 0.36)))
         while True:
             face_obj = ImageFont.truetype(face, size)
             a, b, c, d = face_obj.getbbox(text)
@@ -284,6 +285,20 @@ def _panel_image(panel, canvas, path):
         overlay.alpha_composite(badge, (x, y))
         y += badge.height - round(7 * unit)
     overlay.save(path)
+
+
+PUSH_IN = 0.07     # the opening model grows 7% over its panel: never a still
+
+
+def push_in(frames: int, amount: float = PUSH_IN) -> str:
+    """A slow, eased zoom on the model layer, subpixel-smooth (perspective,
+    not zoompan, whose integer rounding jitters)."""
+    n = max(1, frames - 1)
+    r = f"({amount:.4f}*(0.5-0.5*cos(PI*min(1,on/{n}))))"
+    lo, hi = f"{r}/2", f"(1-{r}/2)"
+    return (f"perspective=x0='W*{lo}':y0='H*{lo}':x1='W*{hi}':y1='H*{lo}':"
+            f"x2='W*{lo}':y2='H*{hi}':x3='W*{hi}':y3='H*{hi}':"
+            "eval=frame:interpolation=linear")
 
 
 def render(spec, target):
@@ -308,6 +323,7 @@ def render(spec, target):
             label = temp / f'panel{i}.png'
             _panel_image(panel, spec.canvas, label)
             cmd.extend(['-threads', '2', '-ss', f'{start:.4f}', '-i', str(source),
+                        '-loop', '1', '-t', f'{frames / spec.fps + 0.5:.3f}',
                         '-i', str(label)])
             # Use the checked visible envelope for this panel, never a
             # centre crop from its focus hint or the later body shot.
@@ -318,17 +334,19 @@ def render(spec, target):
             fg_h = round(h * (0.55 if portrait else 0.90) / 2) * 2
             place_x = "(W-w)/2" if portrait else "W-w-W*0.025"
             place_y = "(H-h)/2+H*0.055" if portrait else "(H-h)/2"
-            slide = max(10, round(w * 0.022))
+            slide = max(10, round(w * 0.05))
+            push = push_in(frames)
             chains.append(
                 f'[{2*i}:v]fps={spec.fps},trim=end_frame={frames},setpts=PTS-STARTPTS,'
                 f'split=2[back{i}][front{i}];'
                 f'[back{i}]scale={w}:{h}:force_original_aspect_ratio=increase,'
                 f'crop={w}:{h},setsar=1,gblur=sigma=36,eq=brightness=-0.19[wash{i}];'
                 f'[front{i}]{trim}scale={fg_w}:{fg_h}:force_original_aspect_ratio=decrease:'
-                f'force_divisible_by=2,setsar=1[model{i}];'
+                f'force_divisible_by=2,setsar=1,{push}[model{i}];'
                 f'[wash{i}][model{i}]overlay=x={place_x}:y={place_y}[base{i}];'
-                f"[base{i}][{2*i+1}:v]overlay=x='-{slide}*exp(-n/2)':y=0:"
-                f'eval=frame:repeatlast=1,format=yuv420p[v{i}]')
+                f'[{2*i+1}:v]format=rgba,fade=t=in:st=0:d=0.35:alpha=1[label{i}];'
+                f"[base{i}][label{i}]overlay=x='-{slide}*exp(-n/4)':y=0:"
+                f'eval=frame:shortest=1,format=yuv420p[v{i}]')
         graph = ';'.join(chains) + ';[v0][v1]concat=n=2:v=1:a=0[v]'
         cmd.extend(['-filter_complex_threads', '2', '-filter_complex', graph,
                     '-map', '[v]', '-an', '-frames:v', str(total), '-r', str(spec.fps),

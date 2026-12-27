@@ -64,6 +64,7 @@ from .artifacts import (Animation, AnimationDirection, Artifact,
                         Story, VisionAnalysis)
 from . import reference
 from .base import Agent, AgentContext
+from .tools.llm_tools import prefer_for
 from .tools import asset_library as _AL
 from .trace import TraceSpan
 
@@ -283,7 +284,8 @@ class AnimationAgent(Agent):
         span.tool("llm.complete_json", purpose="animation",
                   beats=len(story.beats) if st_ok else 0,
                   capabilities=len(caps), prompt_chars=len(prompt))
-        raw, reply = ctx.llm.complete_json(prompt, max_tokens=1600, effort="low")
+        raw, reply = ctx.llm.complete_json(prompt, max_tokens=1600, effort="low",
+                                           prefer=prefer_for("animation"))
         cost = Cost(tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
                     usd=reply.usd, wall_s=round(time.time() - started, 2))
         span.llm(reply.tokens_in, reply.tokens_out, reply.usd)

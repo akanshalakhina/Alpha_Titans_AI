@@ -55,6 +55,7 @@ from .artifacts import (Artifact, ContentStrategy, Cost, Decision,
                         NarrationSegment, ResearchReport, Story, Voiceover)
 from .base import Agent, AgentContext
 from . import reference
+from .tools.llm_tools import prefer_for
 from .tools.untrusted import screen_problem
 from .trace import TraceSpan
 
@@ -217,7 +218,8 @@ class VoiceoverAgent(Agent):
         span.tool("llm.complete_json", purpose="voiceover",
                   beats=len(story.beats), strategy=cs_ok, research=r_ok,
                   prompt_chars=len(prompt))
-        raw, reply = ctx.llm.complete_json(prompt, max_tokens=2000)
+        raw, reply = ctx.llm.complete_json(prompt, max_tokens=2000,
+                                           prefer=prefer_for("voiceover"))
         cost = Cost(tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
                     usd=reply.usd, wall_s=round(time.time() - started, 2))
         span.llm(reply.tokens_in, reply.tokens_out, reply.usd)

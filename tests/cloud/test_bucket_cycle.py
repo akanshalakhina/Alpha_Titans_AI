@@ -399,3 +399,15 @@ def test_retry_crash_never_credits_the_prior_pass(fake):
     assert dest + "FAILED.json" in fake.bucket
     assert dest + "DONE.json" not in fake.bucket
     assert fake.runs == [None, ["p63-20260716-s2"]]
+
+
+def test_review_only_drafts_go_to_review_not_finished(fake):
+    """A held 5-second draft must never sit in finished/ looking finished."""
+    fake.review_only = True
+    assert B.main([]) == 0
+    finished = [k for k in fake.bucket if "/finished/" in k]
+    review = [k for k in fake.bucket if "/review/" in k]
+    assert not any(k.endswith(".mp4") for k in finished)
+    assert any(k.endswith("_REVIEW.mp4") for k in review)
+    assert all("/review/2026/07/16/" in k for k in review)
+    assert f"{ROOT}/finished/2026/07/16/DONE.json" in fake.bucket

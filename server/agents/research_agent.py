@@ -51,6 +51,7 @@ from .artifacts import (Artifact, ContentOpportunity, Cost, Decision,
                         EvidenceItem, ResearchReport, TrendItem,
                         VisionAnalysis)
 from .base import Agent, AgentContext
+from .tools.llm_tools import prefer_for
 from .tools.search_tools import SearchClient, SearchHit
 from .trace import TraceSpan
 
@@ -279,7 +280,8 @@ class ResearchAgent(Agent):
                        "current trends, view counts or popularity. Return trends: [].")
         span.tool("llm.complete_json", purpose="research-synthesis",
                   evidence=len(evidence), prompt_chars=len(prompt))
-        raw, reply = ctx.llm.complete_json(prompt, max_tokens=1600)
+        raw, reply = ctx.llm.complete_json(prompt, max_tokens=1600,
+                                           prefer=prefer_for("research"))
         cost = (reply.tokens_in, reply.tokens_out, reply.usd)
         span.llm(*cost)
 

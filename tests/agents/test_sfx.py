@@ -100,3 +100,19 @@ def test_a_failing_mix_keeps_the_score(tmp_path, monkeypatch):
     monkeypatch.setattr(X, "mix", lambda *a, **k: None)
     out, info = X.apply(score, [seg(0), seg(5)], 0.4, None)
     assert out == score and info["sfx"] == "none"
+
+
+def test_an_opening_title_gets_a_mechanical_clank():
+    import numpy as np
+    from types import SimpleNamespace as N
+    from agents.tools import sfx_tools as X
+    segs = [N(clip_id="a", start=0, end=3, duration=3.0, caption=""),
+            N(clip_id="a", start=3, end=6, duration=3.0, caption="")]
+    ev = X.plan(segs, 0.4, None, title_at=0.25)
+    assert ev["title"] == 0.25
+    assert all(abs(w - 0.25) > 0.5 for w in ev["whoosh"])
+    assert X.plan(segs, 0.4, None)["title"] is None
+    buf = X.render(ev)
+    i = int(0.25 * X.SR)
+    assert np.abs(buf[i:i + 2000]).max() > 0.3
+    assert np.abs(X.mech()).max() <= 0.71

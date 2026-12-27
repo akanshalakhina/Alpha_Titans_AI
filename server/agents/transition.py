@@ -57,6 +57,7 @@ import math
 import re
 import time
 
+from .tools.llm_tools import prefer_for
 from .artifacts import (Animation, Artifact, ContentStrategy, Cost, Decision,
                         Story, Transition, TransitionChoice)
 from .base import Agent, AgentContext
@@ -252,7 +253,8 @@ class TransitionAgent(Agent):
         span.tool("llm.complete_json", purpose="transition",
                   junctions=len(junctions), kinds=len(kinds),
                   prompt_chars=len(prompt))
-        raw, reply = ctx.llm.complete_json(prompt, max_tokens=1400, effort="low")
+        raw, reply = ctx.llm.complete_json(prompt, max_tokens=1400, effort="low",
+                                           prefer=prefer_for("transition"))
         cost = Cost(tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
                     usd=reply.usd, wall_s=round(time.time() - started, 2))
         span.llm(reply.tokens_in, reply.tokens_out, reply.usd)
