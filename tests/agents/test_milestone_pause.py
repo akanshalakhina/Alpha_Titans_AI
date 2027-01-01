@@ -24,6 +24,7 @@ def test_middle_captions_are_numbered_and_paused(monkeypatch):
     assert [s["caption"] for s in segs] == [
         "What is this?", "01  Arms on", "", "02  Core joined", "Done"]
     assert [bool(s.get("pause")) for s in segs] == [False, True, False, True, False]
+    assert [bool(s.get("step_label")) for s in segs] == [False, True, False, True, False]
 
 
 def test_no_pause_on_short_or_sped_up_shots_and_switches_work(monkeypatch):
@@ -48,11 +49,18 @@ def test_an_existing_number_is_not_doubled():
 
 def test_pause_trims_the_footage_and_holds_the_last_frame():
     seg = dict(index=2, clip="a.mov", start=1.0, end=4.0, orientation="horizontal",
-               caption="01  Arms on", pause=0.8)
+               caption="01  Arms on", pause=0.8, step_label=True)
     body, label, _ = bv.fit_filter(seg, (1920, 1080))
     assert "trim=start=1.000000:end=3.200000" in body
     assert "tpad=stop_mode=clone:stop_duration=0.80" in body
     assert "fontsize=58" in body and "60*max(0" in body
+
+
+def test_the_hook_caption_keeps_its_plain_style():
+    seg = dict(index=1, clip="a.mov", start=0.0, end=3.0, orientation="horizontal",
+               caption="What is this?")
+    body, _, _ = bv.fit_filter(seg, (1920, 1080))
+    assert "fontsize=48" in body and "60*max(0" not in body and "24*max(0" in body
 
 
 @needs_ffmpeg
@@ -74,11 +82,12 @@ def test_a_paused_part_keeps_its_length(tmp_path):
 
 
 def test_a_number_that_would_overflow_the_line_is_left_off():
-    room = bv.caption_chars((1080, 1920))
+    room = bv.caption_chars((1080, 1920), bv.STEP_SCALE)
     long_cap = "x" * (room - 2)
     segs = _segs(["hook", long_cap, "reveal"])
     bv.mark_milestones(segs, (1080, 1920))
     assert segs[1]["caption"] == long_cap and segs[1].get("pause")
+    assert not segs[1].get("step_label"), "kept at the size the caption was written for"
 
 
 def test_the_renderer_and_the_caption_agent_agree_on_the_budget():

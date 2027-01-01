@@ -58,6 +58,7 @@ PRESET = os.environ.get("AT_PRESET") or "veryfast"
 # Dec 2026: "a short pause after each stage is completed".
 PAUSE_S = 0.8
 PAUSE_MIN_SLOT = 2.5
+STEP_SCALE = 1.2        # a numbered step label is 20% larger than a caption
 
 
 def _switch(name):
@@ -65,10 +66,10 @@ def _switch(name):
         "off", "0", "false", "no")
 
 
-def caption_chars(canvas):
+def caption_chars(canvas, scale=1.0):
     """Characters one caption line holds (the Caption agent's own budget)."""
     cw, ch = canvas
-    return int(0.9 * cw / (0.6 * (56 if ch > cw else 58)))
+    return int(0.9 * cw / (0.6 * (56 if ch > cw else 48) * scale))
 
 
 def mark_milestones(segments, canvas=(1920, 1080)):
@@ -76,7 +77,7 @@ def mark_milestones(segments, canvas=(1920, 1080)):
     a closing pause. First and last shots are the hook and the reveal. A
     number that would push a line past the screen width is left off."""
     middle = segments[1:-1] if len(segments) > 2 else []
-    room = caption_chars(canvas)
+    room = caption_chars(canvas, STEP_SCALE)
     n = 0
     for s in middle:
         cap = str(s.get("caption") or "").strip()
@@ -84,9 +85,11 @@ def mark_milestones(segments, canvas=(1920, 1080)):
             continue
         n += 1
         label = "%02d  %s" % (n, cap)
-        if (_switch("AT_STEP_NUMBERS") and not cap[:1].isdigit()
-                and len(label) <= room):
-            s["caption"] = label
+        if _switch("AT_STEP_NUMBERS") and len(label) <= room:
+            # larger and numbered, only when the larger line still fits
+            if not cap[:1].isdigit():
+                s["caption"] = label
+            s["step_label"] = True
         slot = float(s["end"]) - float(s["start"])
         if (_switch("AT_MILESTONE_PAUSE") and slot >= PAUSE_MIN_SLOT
                 and float(s.get("speed") or 1.0) == 1.0 and not s.get("ramp_k")):
@@ -1098,20 +1101,22 @@ def fit_filter(seg, canvas, crop=None, overlays=None):
         return _with_overlays(body, vlabel)
     # vertical output keeps captions clear of the platform UI
     y = "h-470" if ch > cw else "h-160"
-    # long video 20% larger than before (outside review of a 1920x1080 cut:
-    # step labels were too small to follow). A Short keeps 56 px: its 1080 px
-    # width already limits a line to 28 characters.
-    size = 56 if ch > cw else 58
+    size = 56 if ch > cw else 48
     dur = (seg["end"] - seg["start"]) / speed
     a, b = 0.25, max(dur - 0.35, 0.5)
-    # animated: the line slides in from the left as it fades in, and fades out
+    x, ypos = "x=(w-text_w)/2", "%s+24*max(0\\,1-(t-%.2f)/0.3)" % (y, a)
+    if seg.get("step_label"):
+        # a numbered step (outside review, Dec 2026: step labels too small):
+        # 20% larger, sliding in from the left. The hook and the reveal keep
+        # the plain rise, so the opening is judged on its footage alone.
+        size = int(round(size * STEP_SCALE))
+        x, ypos = x + "-60*max(0\\,1-(t-%.2f)/0.3)" % a, y
+    # animated: the line fades in while it moves into place, and fades out
     body += (";%sdrawtext=fontfile=%s:text='%s':fontsize=%d:fontcolor=white:"
-             "borderw=3:bordercolor=black@0.7:"
-             "x=(w-text_w)/2-60*max(0\\,1-(t-%.2f)/0.3):"
-             "y=%s:"
+             "borderw=3:bordercolor=black@0.7:%s:y=%s:"
              "alpha='min(1\\,max(0\\,min((t-%.2f)/0.3\\,(%.2f-t)/0.25)))':"
              "enable='between(t\\,%.2f\\,%.2f)'[vc]"
-             % (vlabel, esc_path(FONT), esc(text), size, a, y, a, b, a, b))
+             % (vlabel, esc_path(FONT), esc(text), size, x, ypos, a, b, a, b))
     return _with_overlays(body, "[vc]")
 
 

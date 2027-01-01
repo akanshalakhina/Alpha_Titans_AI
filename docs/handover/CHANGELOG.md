@@ -4,7 +4,7 @@
 
 - **Every master at -14 LUFS.** The bed is measured first and normalised linearly to that measurement (two-pass `loudnorm`, true peak -1 dBTP), then measured again and nudged once if it is more than 0.5 LU off (at most 6 dB, with a limiter). All of this happens on the audio bed before the single mux, so the finished file is written once and its length matches its frames. One pass had landed at -14.4, -14.9 and -16.6 on the same day. `AT_TARGET_LUFS` overrides; the Critic now judges against -14 +/-1.
 - **A pause on each completed step.** A captioned middle shot (a milestone) of 2.5 s or more, not sped up, ends on a 0.8 s hold of its last frame; the footage ends earlier, so the slot, the music and the duration checks are unchanged. `AT_MILESTONE_PAUSE=off` disables it.
-- **Numbered, larger step labels.** Milestone captions are numbered ("02  Arms on the torso") when the number still fits the line, are 20% larger on a long video (48 to 58 px; Shorts keep 56 px), and slide in from the left. `AT_STEP_NUMBERS=off` disables the numbers. A larger font fits fewer characters on a line (49 instead of 60 on 1920 px), so the caption budget is smaller.
+- **Numbered, larger step labels.** Milestone captions are numbered ("02  Arms on the torso"), drawn 20% larger and slide in from the left, when the larger numbered line still fits the width; otherwise they stay a plain caption. The hook and the reveal keep the plain style (a first version enlarged and slid every caption, and the Critic then read the moving text as motion in a weak opening). `AT_STEP_NUMBERS=off` disables it.
 - **Larger watermark.** The corner logo is 13% of the short side at 80% opacity (was 9% at 55%).
 
 ## 1 January 2027: fixes from the first real run on the new code

@@ -95,7 +95,7 @@ def an_animation(intents=("key_phrase", "short_label", "none"), live=True):
 
 GOOD = {
     "captions": [
-        {"beat": 1, "text": "the drive gear bite",
+        {"beat": 1, "text": "the drive gear bite into the idler",
          "intent": "key_phrase", "why": "names the mechanism"},
         {"beat": 2, "text": "doubles the torque", "intent": "short_label",
          "why": "the one number worth reading"},
@@ -245,7 +245,7 @@ def test_a_valid_reply_becomes_grounded_captions(cap_ctx, tracer_span):
     assert p.live and p.caption_type == "reasoned"
     assert [ln.beat_index for ln in p.lines] == [1, 2]
     one, two = p.lines
-    assert one.text == "the drive gear bite"
+    assert one.text == "the drive gear bite into the idler"
     assert one.source == "voiceover" and one.text in LINES[1]
     assert two.text == "doubles the torque" and two.text in LINES[2]
     assert one.position == "bottom_center" and one.style == "outlined_white"
@@ -533,8 +533,7 @@ def test_a_phrase_too_wide_for_one_line_is_cut_back(cap_ctx, tracer_span):
     assert p.lines, "the beat must keep a caption"
     line = p.lines[0].text
     assert len(line) <= budget, "it still has to fit on one line"
-    # a prefix, or a whole comma-separated piece (`_extract`): words in order
-    assert line.rstrip(",;:- ") in longest,         "it must be a PREFIX of the upstream text, never a paraphrase"
+    assert longest.startswith(line.rstrip(",;:- ")),         "it must be a PREFIX of the upstream text, never a paraphrase"
     assert any("cut back to their opening words" in x for x in p.limitations)
 
 
@@ -637,7 +636,7 @@ def test_a_failed_model_with_a_judged_look_extracts_verbatim(cap_ctx,
     assert [ln.beat_index for ln in p.lines] == [1, 2]
     budget = _max_chars(_engine_caption(), clip_set.canvas)
     for ln in p.lines:
-        assert ln.text in LINES[ln.beat_index], "a phrase of it, verbatim"
+        assert LINES[ln.beat_index].startswith(ln.text), "a prefix, verbatim"
         assert len(ln.text) <= budget
         assert len(ln.text.split()) <= WORD_CAP[ln.intent]
         assert ln.source == "voiceover"
