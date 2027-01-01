@@ -51,6 +51,49 @@ CRF = os.environ.get("AT_CRF") or "18"
 # per cent more bytes at the same CRF; the parts are intermediates that the
 # join re-encodes, so they use the fastest preset at a lower (better) CRF.
 PRESET = os.environ.get("AT_PRESET") or "veryfast"
+# A completed step gets a beat: its shot ends on a short hold of the last
+# frame, longer than the crossfade so the finished step is seen standing
+# still. The slot's length does not change (the footage ends earlier), so the
+# cut, the music and the duration checks stay as planned. Outside review,
+# Dec 2026: "a short pause after each stage is completed".
+PAUSE_S = 0.8
+PAUSE_MIN_SLOT = 2.5
+
+
+def _switch(name):
+    return (os.environ.get(name) or "on").strip().lower() not in (
+        "off", "0", "false", "no")
+
+
+def caption_chars(canvas):
+    """Characters one caption line holds (the Caption agent's own budget)."""
+    cw, ch = canvas
+    return int(0.9 * cw / (0.6 * (56 if ch > cw else 58)))
+
+
+def mark_milestones(segments, canvas=(1920, 1080)):
+    """Number the captioned middle shots (the completed steps) and give each
+    a closing pause. First and last shots are the hook and the reveal. A
+    number that would push a line past the screen width is left off."""
+    middle = segments[1:-1] if len(segments) > 2 else []
+    room = caption_chars(canvas)
+    n = 0
+    for s in middle:
+        cap = str(s.get("caption") or "").strip()
+        if not cap:
+            continue
+        n += 1
+        label = "%02d  %s" % (n, cap)
+        if (_switch("AT_STEP_NUMBERS") and not cap[:1].isdigit()
+                and len(label) <= room):
+            s["caption"] = label
+        slot = float(s["end"]) - float(s["start"])
+        if (_switch("AT_MILESTONE_PAUSE") and slot >= PAUSE_MIN_SLOT
+                and float(s.get("speed") or 1.0) == 1.0 and not s.get("ramp_k")):
+            s["pause"] = PAUSE_S
+    return n
+
+
 PART_PRESET = os.environ.get("AT_PART_PRESET") or "ultrafast"
 PART_CRF = os.environ.get("AT_PART_CRF") or "16"
 # segments cut at the same time (each ffmpeg is itself multi-threaded)
@@ -999,10 +1042,15 @@ def fit_filter(seg, canvas, crop=None, overlays=None):
     else:
         retime = ("PTS-STARTPTS" if speed == 1.0
                   else "(PTS-STARTPTS)/%g" % speed)
-    pre = "trim=start=%f:end=%f,setpts=%s" % (seg["start"], seg["end"], retime)
+    pause = float(seg.get("pause") or 0.0) if speed == 1.0 else 0.0
+    pre = "trim=start=%f:end=%f,setpts=%s" % (seg["start"], seg["end"] - pause,
+                                              retime)
     if crop:
         pre += ",crop=%d:%d:%d:%d" % tuple(crop)
     pre += ",fps=%d" % FPS
+    if pause:
+        # hold the finished step: the last frame, for the footage cut above
+        pre += ",tpad=stop_mode=clone:stop_duration=%.2f" % pause
     # a per-shot grade (brightness/colour/sharpness) measured upstream;
     # absent on older manifests, which therefore render exactly as before
     if seg.get("look"):
@@ -1050,16 +1098,20 @@ def fit_filter(seg, canvas, crop=None, overlays=None):
         return _with_overlays(body, vlabel)
     # vertical output keeps captions clear of the platform UI
     y = "h-470" if ch > cw else "h-160"
-    size = 56 if ch > cw else 48
+    # long video 20% larger than before (outside review of a 1920x1080 cut:
+    # step labels were too small to follow). A Short keeps 56 px: its 1080 px
+    # width already limits a line to 28 characters.
+    size = 56 if ch > cw else 58
     dur = (seg["end"] - seg["start"]) / speed
     a, b = 0.25, max(dur - 0.35, 0.5)
-    # animated: the line fades in while rising 24px, and fades out
+    # animated: the line slides in from the left as it fades in, and fades out
     body += (";%sdrawtext=fontfile=%s:text='%s':fontsize=%d:fontcolor=white:"
-             "borderw=3:bordercolor=black@0.7:x=(w-text_w)/2:"
-             "y=%s+24*max(0\\,1-(t-%.2f)/0.3):"
+             "borderw=3:bordercolor=black@0.7:"
+             "x=(w-text_w)/2-60*max(0\\,1-(t-%.2f)/0.3):"
+             "y=%s:"
              "alpha='min(1\\,max(0\\,min((t-%.2f)/0.3\\,(%.2f-t)/0.25)))':"
              "enable='between(t\\,%.2f\\,%.2f)'[vc]"
-             % (vlabel, esc_path(FONT), esc(text), size, y, a, a, b, a, b))
+             % (vlabel, esc_path(FONT), esc(text), size, a, y, a, b, a, b))
     return _with_overlays(body, "[vc]")
 
 
@@ -1088,6 +1140,10 @@ def stage_cut(args):
               "the rest render without captions." % (len(caps), len(m["segments"])))
     for s, cap in zip(m["segments"], caps + [""] * len(m["segments"])):
         s["caption"] = str(cap).strip()
+    steps = mark_milestones(m["segments"], m.get("canvas") or (1920, 1080))
+    if steps:
+        print("Milestones: %d step(s) numbered, %d with a %.1fs pause."
+              % (steps, sum(1 for s in m["segments"] if s.get("pause")), PAUSE_S))
     save(args.out, m)
 
     # Graphics, beside the captions and read the same way. Absent is the

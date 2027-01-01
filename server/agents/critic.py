@@ -31,10 +31,10 @@ HOOK_OPENING_CAP_S = 8.0
 
 
 # Loudness. ebur128 reports its floor (about -70) for digital silence, and
-# the master stage normalises a real bed to -16, so the two are nowhere near
-# each other and the floor does not need to be tight.
-TARGET_LUFS = -16.0
-LUFS_TOLERANCE = 1.5
+# the master stage normalises a real bed to -14 (two passes plus a check),
+# so the two are nowhere near each other and the floor does not need to be tight.
+TARGET_LUFS = -14.0
+LUFS_TOLERANCE = 1.0
 SILENCE_LUFS = -50.0
 
 

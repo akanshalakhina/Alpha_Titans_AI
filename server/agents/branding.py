@@ -58,6 +58,7 @@ FPS = 30
 # same speed setting as the renderer (veryfast: ~2x "fast", same CRF)
 PRESET = os.environ.get("AT_PRESET") or "veryfast"
 SUFFIX = "_branded"
+WATERMARK_SHARE, WATERMARK_ALPHA = 0.13, 0.8
 
 _FONTS = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -302,9 +303,11 @@ def brand_video(video, *, vertical: bool, dest=None) -> Path:
         if p is video and wm is not None:
             # a small logo in the corner of the video itself: the same mark
             # on every upload is what makes a channel recognisable
-            lw = int(min(w, h) * 0.09)
+            # 13% of the short side at 80% opacity: at 9% and 55% it was
+            # too small to read (outside review, Dec 2026)
+            lw = int(min(w, h) * WATERMARK_SHARE)
             pre.append(f"[{n}:v]scale={lw}:-1,format=rgba,"
-                       f"colorchannelmixer=aa=0.55[wm]")
+                       f"colorchannelmixer=aa={WATERMARK_ALPHA}[wm]")
             pre.append(f"[{i}:v]scale={w}:{h},setsar=1,fps={FPS}[m{i}];"
                        f"[m{i}][wm]overlay=W-w-{lw // 3}:{lw // 3},"
                        f"{band + ',' if band else ''}"

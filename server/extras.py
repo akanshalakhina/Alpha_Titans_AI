@@ -253,6 +253,78 @@ def loudness(path: Path) -> float | None:
     return float(m.group(1)) if m else None
 
 
+# Loudness target. YouTube, Shorts and Reels all play back near -14 LUFS, so
+# a master there is neither turned down nor left quiet next to other videos.
+# One loudnorm pass guesses from the start of the track and missed by up to
+# 2.6 LU on short cuts (1 Jan runs: -14.4, -14.9, -16.6), so the bed is
+# measured first and then normalised linearly to that measurement, and the
+# finished file is measured again and nudged once if it is still off.
+LOUD_TP, LOUD_LRA, LOUD_FIX_LU, LOUD_MAX_GAIN = -1.0, 11.0, 0.5, 6.0
+
+
+def target_lufs() -> float:
+    try:
+        v = float(os.environ.get("AT_TARGET_LUFS", "-14"))
+    except ValueError:
+        return -14.0
+    return v if -24.0 <= v <= -9.0 else -14.0
+
+
+def loudnorm_filter(track, target: float, on_line=None) -> str:
+    """Two-pass loudnorm: measure the bed, then normalise to the measurement."""
+    base = f"loudnorm=I={target:g}:TP={LOUD_TP:g}:LRA={LOUD_LRA:g}"
+    rc, out = run([FFMPEG, "-nostdin", "-hide_banner", "-i", track,
+                   "-af", base + ":print_format=json", "-f", "null", "-"])
+    m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", out or "")
+    try:
+        meas = json.loads(m.group(0)) if (rc == 0 and m) else None
+        vals = {k: float(meas[k]) for k in ("input_i", "input_tp", "input_lra",
+                                             "input_thresh", "target_offset")}
+    except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+        vals = None
+    if not vals or vals["input_i"] <= -70 or not all(
+            math.isfinite(v) for v in vals.values()):
+        if on_line:
+            on_line("loudness: could not measure the bed; one-pass levelling")
+        return base
+    return (f"{base}:measured_I={vals['input_i']:.2f}:measured_TP={vals['input_tp']:.2f}"
+            f":measured_LRA={vals['input_lra']:.2f}:measured_thresh={vals['input_thresh']:.2f}"
+            f":offset={vals['target_offset']:.2f}:linear=true")
+
+
+def loudness_fix_gain(measured, target: float) -> float | None:
+    """dB to add to a finished master, or None when it is close enough or silent."""
+    if measured is None or not math.isfinite(measured) or measured <= -50:
+        return None
+    gain = target - measured
+    if abs(gain) <= LOUD_FIX_LU:
+        return None
+    return max(-LOUD_MAX_GAIN, min(LOUD_MAX_GAIN, gain))
+
+
+def level_bed(track: Path, dest: Path, target: float, on_line=None) -> Path:
+    """The bed at `target` LUFS: two-pass loudnorm, then one checked nudge.
+    Falls back to the untouched track if ffmpeg cannot write it."""
+    rc, out = run([FFMPEG, "-nostdin", "-v", "error", "-y", "-i", track,
+                   "-af", loudnorm_filter(track, target, on_line),
+                   "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", dest])
+    if rc != 0 or not dest.exists():
+        if on_line:
+            on_line("loudness: levelling failed; the track is used as it is")
+        return track
+    gain = loudness_fix_gain(loudness(dest), target)
+    if gain is None:
+        return dest
+    if on_line:
+        on_line(f"loudness: {gain:+.1f} dB to reach {target:g} LUFS")
+    fixed = dest.with_name(dest.stem + "_fix.wav")
+    rc, out = run([FFMPEG, "-nostdin", "-v", "error", "-y", "-i", dest,
+                   "-af", f"volume={gain:.2f}dB,alimiter=limit="
+                          f"{10 ** (LOUD_TP / 20):.4f}:level=disabled",
+                   "-c:a", "pcm_s16le", fixed])
+    return fixed if rc == 0 and fixed.exists() else dest
+
+
 def frame_count(path: Path) -> int | None:
     rc, out = run([FFPROBE, "-v", "error", "-count_frames",
                    "-select_streams", "v:0", "-show_entries",
@@ -488,11 +560,15 @@ def master_stage(job_id: str, settings: dict, on_line) -> dict:
     final = bd / f"{tag}_{kind}.mp4"
 
     on_line("muxing and loudness-normalising")
+    target = target_lufs()
     if track and track.exists():
+        # Level the bed on its own first, so the final file is muxed exactly
+        # once: re-encoding a finished master to correct its level padded the
+        # audio and made the container 0.1 s longer than its frames.
+        levelled = level_bed(track, bd / "_levelled.wav", target, on_line)
         rc, out = run([FFMPEG, "-nostdin", "-v", "error", "-y",
-                       "-i", video, "-i", track, "-filter_complex",
-                       "[1:a]loudnorm=I=-15:TP=-1.5:LRA=11,"
-                       "aformat=sample_fmts=fltp:sample_rates=48000:"
+                       "-i", video, "-i", levelled, "-filter_complex",
+                       "[1:a]aformat=sample_fmts=fltp:sample_rates=48000:"
                        "channel_layouts=stereo[a]",
                        "-map", "0:v", "-map", "[a]", "-c:v", "copy",
                        "-c:a", "aac", "-b:a", "192k",
