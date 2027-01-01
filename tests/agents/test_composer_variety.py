@@ -187,3 +187,41 @@ def test_the_prompt_carries_roles_and_the_tempo_hint(monkeypatch, tmp_path):
     assert '"role": "reveal"' in seen["prompt"] and '"role": "milestone"' in seen["prompt"]
     assert "Tempo near 120" in seen["prompt"]
     assert got.parts[-1].shot == 3 and got.parts[-1].energy == 5
+
+
+# ---------------------------------------------- one retry on a bad score
+
+def _llm(replies, prompts):
+    class LLM:
+        def compose_json(self, prompt):
+            prompts.append(prompt)
+            return replies.pop(0), SimpleNamespace(tokens_in=1, tokens_out=1, usd=0.01)
+    return LLM()
+
+
+def _music():
+    return SimpleNamespace(sonic_direction="x", mood="bright", instrumentation=[],
+                           energy_arc="rise", avoid=[])
+
+
+def test_a_score_that_breaks_the_shape_is_asked_for_once_more(monkeypatch, tmp_path):
+    monkeypatch.setenv("AT_SCORE_HISTORY", str(tmp_path / "h.json"))
+    bad = song().model_dump()
+    bad["parts"][0]["melody"] = [72, 0, 76]            # not a full bar
+    prompts, spent, lines = [], [], []
+    spec = _spec(["", ""], [2.0, 2.0])
+    got, _ = C.request(_llm([bad, song().model_dump()], prompts), spec, _music(),
+                       [2.0], lines.append, SimpleNamespace(llm=lambda *a: spent.append(a)))
+    assert got is not None and len(prompts) == 2 and len(spent) == 2
+    assert "previous reply could not be used" in prompts[1]
+    assert any("asking once more" in l for l in lines)
+
+
+def test_two_bad_scores_still_fall_back(monkeypatch, tmp_path):
+    monkeypatch.setenv("AT_SCORE_HISTORY", str(tmp_path / "h.json"))
+    bad = {"bpm": 500}
+    prompts = []
+    with pytest.raises(ValueError):
+        C.request(_llm([bad, dict(bad)], prompts), _spec(["", ""], [2.0, 2.0]),
+                  _music(), [2.0], lambda _l: None, SimpleNamespace(llm=lambda *a: None))
+    assert len(prompts) == 2

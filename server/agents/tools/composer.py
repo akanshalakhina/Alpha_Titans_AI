@@ -280,16 +280,40 @@ Each part repeats up to the next cue. All pitches must be 36-92.
 """ + _recent_note([r for r in history if r.get("job") != job_id]) + """Data:
 """ + json.dumps(brief, ensure_ascii=False)
     prompt = prompt.replace("{bpm_hint}", str(bpm_hint))
-    raw, reply = llm.compose_json(prompt)
-    span.llm(reply.tokens_in, reply.tokens_out, reply.usd)
-    if raw is None:
-        emit("No Claude score returned; no replacement music allowed")
-        return None, reply
-    song = shape_to_video(vary(validate(raw, len(timeline)), job_id, history), roles)
+    # A reply that breaks the shape (27 Dec real run: one Short lost its
+    # Claude score to a ValidationError) gets one more try, told what was
+    # wrong. A second bad reply raises as before and the built-in score runs.
+    song = None
+    for attempt in range(1 + SCORE_RETRIES):
+        raw, reply = llm.compose_json(prompt)
+        span.llm(reply.tokens_in, reply.tokens_out, reply.usd)
+        if raw is None:
+            emit("No Claude score returned; no replacement music allowed")
+            return None, reply
+        try:
+            song = validate(raw, len(timeline))
+            break
+        except ValueError as exc:               # pydantic ValidationError too
+            if attempt == SCORE_RETRIES:
+                raise
+            emit(f"Claude score did not fit the shape ({type(exc).__name__}); asking once more")
+            prompt = _retry_prompt(prompt, exc, len(timeline))
+    song = shape_to_video(vary(song, job_id, history), roles)
     remember(song, job_id)
     emit(f"score sound: {song.lead} lead, {song.pad} pad, {song.bass} bass, "
          f"{song.groove} groove, {song.bpm} BPM")
     return song, reply
+
+
+SCORE_RETRIES = 1
+
+
+def _retry_prompt(prompt, exc, count):
+    problem = " ".join(str(exc).split())[:400]
+    return (prompt + "\n\nYour previous reply could not be used: " + problem +
+            f"\nReturn the whole JSON again. Part shots must rise from 1 and stay "
+            f"at or below {count}; every melody has 8, 16, 24 or 32 steps with "
+            "at least one note; all pitches 36-92.\n")
 
 
 def validate(raw, count):

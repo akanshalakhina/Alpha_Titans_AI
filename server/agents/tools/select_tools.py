@@ -409,6 +409,8 @@ def total_with_crossfades(durations: list[float], xfade: float) -> float:
 TOP_UP_SHOT = 6.0
 # Below this there is nothing worth cutting to.
 TOP_UP_MIN = 2.0
+# A long draft shorter than this share of its target is not replanned.
+REPLAN_MIN_SHARE = 0.5
 # A looked-at window scoring below this (0-10, shot_check) is not used: an
 # empty table or a hand over the lens is worse than a shorter video.
 TOP_UP_MIN_LOOK = 5.0

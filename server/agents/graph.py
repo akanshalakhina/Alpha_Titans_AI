@@ -1128,7 +1128,12 @@ def node_editing_director(state: GraphState) -> dict:
                 # Never ask a grader to legitimise an excerpt as the full brief.
                 report = creative.hold(length_issue)
                 report["duration_issue"] = length_issue
+                # A replan can close a gap, not conjure missing steps: a
+                # draft under REPLAN_MIN_SHARE of the target (27 Dec real
+                # run: 23 s of 300 s) is held at once, not paid for twice.
                 if (review_on and round_no == 1 and len(art.payload.segments) >= 2 and
+                        art.payload.total_duration
+                        >= select.REPLAN_MIN_SHARE * clip_art.payload.target_seconds and
                         sum(c.technical.duration for c in clip_art.payload.usable_clips)
                         >= clip_art.payload.target_seconds - select.TOP_UP_MIN):
                     report.update(decision="REWRITE", issues=["duration"], replace_shots=[],

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1 January 2027: fixes from the first real run on the new code
+
+Staging run of 3 Dec footage on b713dde (1 long + 3 Shorts): 1 h, $5.95 of model spend, nothing approved. The footage had 13 observed steps and none complete, so the holds were right; two things were wasteful.
+
+- **Claude score gets one retry.** A score reply that fails validation is asked for again, told what was wrong (`composer.SCORE_RETRIES = 1`). Before, one Short fell back to the built-in score on the first bad reply.
+- **No paid replan of a hopeless long draft.** A long draft under half its target (`select_tools.REPLAN_MIN_SHARE = 0.5`) is held at once instead of replanned; the 3 Dec long was 23 s of 300 s and was replanned anyway.
+
 ## 27 December 2026: fixes from the pipeline health report
 
 Driven by `docs/handover/HEALTH_REPORT_2026-12-27.md` (VM runs of 12–16 Dec) and an outside review of a delivered video.

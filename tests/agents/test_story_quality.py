@@ -1172,9 +1172,12 @@ def test_release_gate_never_approves_a_held_cut():
     assert package._release_issue(item) == "Creative approval missing or below threshold"
 
 
-# With review on: three candidate plans, then one replan of the shortfall.
-@pytest.mark.parametrize("review_enabled,attempts", [(True, 4), (False, 1)])
-def test_a_six_second_excerpt_is_not_a_long_video(monkeypatch, review_enabled, attempts):
+# With review on: three candidate plans. A draft under half the target is
+# held without a paid replan; one at half or more gets one replan.
+@pytest.mark.parametrize("review_enabled,attempts,planned", [
+    (True, 3, 6.43), (False, 1, 6.43), (True, 4, 40.0)])
+def test_a_six_second_excerpt_is_not_a_long_video(monkeypatch, review_enabled, attempts,
+                                                  planned):
     from agents import creative_hook as hook, graph
     clips = _set(60.0)
     source = SimpleNamespace(payload=clips, artifact_id="source")
@@ -1189,14 +1192,14 @@ def test_a_six_second_excerpt_is_not_a_long_video(monkeypatch, review_enabled, a
     for name in ("compete", "picture_rewrite", "adaptive_story", "review_draft"):
         monkeypatch.setattr(hook, name, Mock(side_effect=AssertionError(name)))
     excerpt = plan(seg(1, "a.mov", 0, 3.0), seg(2, "a.mov", 10, 3.83)).model_copy(
-        update={"target_seconds": 60.0, "total_duration": 6.43})
+        update={"target_seconds": 60.0, "total_duration": planned})
     draft = Mock(return_value=SimpleNamespace(payload=excerpt, artifact_id="too-short"))
     monkeypatch.setattr(graph.EditingDirectorAgent, "execute", draft)
     out = graph.node_editing_director({"job_id": "long"})
     assert draft.call_count == attempts
     assert graph.route_after_edit(out) == "hold"
     record = out["creative_reviews"][-1]
-    assert record["target_seconds"] == 60 and record["planned_seconds"] == 6.43
+    assert record["target_seconds"] == 60 and record["planned_seconds"] == planned
     assert record["duration_issue"] and not record.get("review_only_plan")
     assert not hook.best_review_draft([dict(record, score=95, answer_shot=2)])
 
